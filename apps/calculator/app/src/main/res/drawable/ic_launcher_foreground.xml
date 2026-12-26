@@ -1,0 +1,26 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Top-left: plus -->
+    <path
+        android:fillColor="#F5F7FA"
+        android:pathData="M34,26h4v20h-4zM26,34h20v4h-20z" />
+    <!-- Top-right: minus -->
+    <path
+        android:fillColor="#93C5FD"
+        android:pathData="M62,34h20v4h-20z" />
+    <!-- Bottom-left: multiply -->
+    <path
+        android:fillColor="#93C5FD"
+        android:pathData="M28.5,65.5l2.8,-2.8l14.2,14.2l-2.8,2.8zM42.7,62.7l2.8,2.8l-14.2,14.2l-2.8,-2.8z" />
+    <!-- Bottom-right: equals accent circle -->
+    <path
+        android:fillColor="#3B82F6"
+        android:pathData="M72,72m-14,0a14,14 0,1 1,28 0a14,14 0,1 1,-28 0" />
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M64,67.5h16v3h-16zM64,73.5h16v3h-16z" />
+</vector>
