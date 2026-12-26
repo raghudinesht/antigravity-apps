@@ -24,7 +24,7 @@ Signing keystores (`*.jks`, `*.keystore`) are always gitignored and never commit
 
 | App | Description | Source | Latest APK |
 | --- | --- | --- | --- |
-| **Calculator** | Dark-mode calculator with live preview, smart parentheses, history, and optional scientific mode | [`apps/calculator/`](apps/calculator/) | [calculator-v1.0.0](https://github.com/raghudinesht/antigravity-apps/releases/tag/calculator-v1.0.0) |
+| **Calculator** | Dark-mode calculator with live preview, smart parentheses, history, and optional scientific mode | [`apps/calculator/`](apps/calculator/) | [calculator-v1.0.1](https://github.com/raghudinesht/antigravity-apps/releases/tag/calculator-v1.0.1) |
 
 ## Building an App Locally
 
@@ -35,4 +35,4 @@ cd apps/calculator
 ./build-apk.sh
 ```
 
-The signed APK will be output to `apps/calculator/build/calculator-v1.0.0.apk`.
+The signed APK will be output to `apps/calculator/build/calculator-v1.0.1.apk`.

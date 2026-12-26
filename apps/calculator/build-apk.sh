@@ -19,8 +19,9 @@ TEST_DIR="$APP_DIR/app/src/test/java"
 MANIFEST="$APP_DIR/app/src/main/AndroidManifest.xml"
 TEST_OBJ_DIR="$OUT_DIR/test-obj"
 
+VERSION_NAME="$(grep -oE 'android:versionName="[^"]+"' "$MANIFEST" | head -n 1 | cut -d'"' -f2)"
 UNALIGNED_APK="$OUT_DIR/calculator-unaligned.apk"
-FINAL_APK="$OUT_DIR/calculator-v1.0.0.apk"
+FINAL_APK="$OUT_DIR/calculator-v${VERSION_NAME:-1.0.1}.apk"
 
 KEYSTORE="${KEYSTORE_PATH:-$HOME/.android/debug.keystore}"
 KEYSTORE_PASS="${KEYSTORE_PASS:-android}"
@@ -68,12 +69,11 @@ mapfile -t CLASS_FILES < <(find "$OBJ_DIR" -name "*.class" | sort)
   --output "$DEX_DIR" \
   "${CLASS_FILES[@]}"
 
-echo "==> Packaging classes.dex into APK"
+echo "==> Packaging classes.dex into APK (uncompressed)"
 python3 - <<PYEOF
-import zipfile, os
-with zipfile.ZipFile("$UNALIGNED_APK", "a", compression=zipfile.ZIP_DEFLATED) as zf:
-    dex_path = "$DEX_DIR/classes.dex"
-    zf.write(dex_path, "classes.dex")
+import zipfile
+with zipfile.ZipFile("$UNALIGNED_APK", "a", compression=zipfile.ZIP_STORED) as zf:
+    zf.write("$DEX_DIR/classes.dex", "classes.dex")
 PYEOF
 
 echo "==> Zipaligning APK"
@@ -93,12 +93,16 @@ if [ ! -f "$KEYSTORE" ]; then
     -dname "CN=Android Debug,O=Android,C=US" >/dev/null 2>&1
 fi
 
-echo "==> Signing APK with apksigner"
+echo "==> Signing APK with apksigner (v1 + v2 + v3)"
 "$BUILD_TOOLS/apksigner" sign \
   --ks "$KEYSTORE" \
   --ks-pass "pass:$KEYSTORE_PASS" \
   --ks-key-alias "$KEY_ALIAS" \
   --key-pass "pass:$KEY_PASS" \
+  --min-sdk-version 26 \
+  --v1-signing-enabled true \
+  --v2-signing-enabled true \
+  --v3-signing-enabled true \
   --out "$FINAL_APK" \
   "$OUT_DIR/calculator-aligned.apk"
 

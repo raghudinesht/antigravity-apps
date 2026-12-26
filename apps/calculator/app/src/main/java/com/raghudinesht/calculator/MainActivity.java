@@ -45,30 +45,54 @@ public class MainActivity extends Activity {
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
-        configureSystemBars();
-        setContentView(R.layout.activity_main);
+        try {
+            setContentView(R.layout.activity_main);
 
-        applyWindowInsets(findViewById(R.id.root_container));
+            View root = findViewById(R.id.root_container);
+            applyWindowInsets(root);
+            configureSystemBars(root);
 
-        historyStore = new HistoryStore(this);
-        tvExpression = findViewById(R.id.tv_expression);
-        tvResult = findViewById(R.id.tv_result);
-        expressionScroll = findViewById(R.id.expression_scroll);
-        scientificPanel = findViewById(R.id.scientific_panel);
-        btnSciToggle = findViewById(R.id.btn_sci_toggle);
-        btnDegToggle = findViewById(R.id.btn_deg_toggle);
+            historyStore = new HistoryStore(this);
+            tvExpression = findViewById(R.id.tv_expression);
+            tvResult = findViewById(R.id.tv_result);
+            expressionScroll = findViewById(R.id.expression_scroll);
+            scientificPanel = findViewById(R.id.scientific_panel);
+            btnSciToggle = findViewById(R.id.btn_sci_toggle);
+            btnDegToggle = findViewById(R.id.btn_deg_toggle);
 
-        if (savedInstanceState != null) {
-            expression = savedInstanceState.getString(STATE_EXPR, "");
-            errorText = savedInstanceState.getString(STATE_ERROR_TEXT, "");
-            justEvaluated = savedInstanceState.getBoolean(STATE_JUST_EVALUATED, false);
-            sciVisible = savedInstanceState.getBoolean(STATE_SCI_VISIBLE, false);
-            useDegrees = savedInstanceState.getBoolean(STATE_USE_DEGREES, true);
+            if (savedInstanceState != null) {
+                expression = savedInstanceState.getString(STATE_EXPR, "");
+                errorText = savedInstanceState.getString(STATE_ERROR_TEXT, "");
+                justEvaluated = savedInstanceState.getBoolean(STATE_JUST_EVALUATED, false);
+                sciVisible = savedInstanceState.getBoolean(STATE_SCI_VISIBLE, false);
+                useDegrees = savedInstanceState.getBoolean(STATE_USE_DEGREES, true);
+            }
+
+            wireButtons();
+            updateModeChips();
+            updateDisplay();
+        } catch (Throwable t) {
+            showFatalStartupError(t);
         }
+    }
 
-        wireButtons();
-        updateModeChips();
-        updateDisplay();
+    private void showFatalStartupError(Throwable t) {
+        TextView tv = new TextView(this);
+        tv.setBackgroundColor(0xFF0F1115);
+        tv.setTextColor(0xFFFCA5A5);
+        tv.setPadding(48, 96, 48, 48);
+        tv.setTextSize(13f);
+        StringBuilder sb = new StringBuilder("Startup error:\n\n");
+        sb.append(t.getClass().getName()).append(": ").append(t.getMessage()).append("\n\n");
+        for (StackTraceElement el : t.getStackTrace()) {
+            sb.append("at ").append(el.toString()).append("\n");
+        }
+        tv.setText(sb.toString());
+        tv.setTextIsSelectable(true);
+        android.widget.ScrollView sv = new android.widget.ScrollView(this);
+        sv.setBackgroundColor(0xFF0F1115);
+        sv.addView(tv);
+        setContentView(sv);
     }
 
     @Override
@@ -82,51 +106,75 @@ public class MainActivity extends Activity {
     }
 
     @SuppressWarnings("deprecation")
-    private void configureSystemBars() {
-        Window window = getWindow();
-        if (window == null) return;
-        int bg = getColor(R.color.bg_primary);
-        window.setStatusBarColor(bg);
-        window.setNavigationBarColor(bg);
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-            window.setDecorFitsSystemWindows(false);
-            WindowInsetsController controller = window.getInsetsController();
-            if (controller != null) {
-                controller.setSystemBarsAppearance(0,
-                        WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS
-                                | WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS);
+    private void configureSystemBars(final View root) {
+        if (root == null) return;
+        root.post(() -> {
+            try {
+                Window window = getWindow();
+                if (window == null) return;
+                if (Build.VERSION.SDK_INT < 35) {
+                    int bg = getColor(R.color.bg_primary);
+                    window.setStatusBarColor(bg);
+                    window.setNavigationBarColor(bg);
+                }
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                    if (Build.VERSION.SDK_INT < 35) {
+                        window.setDecorFitsSystemWindows(false);
+                    }
+                    WindowInsetsController controller = root.getWindowInsetsController();
+                    if (controller == null) {
+                        controller = window.getInsetsController();
+                    }
+                    if (controller != null) {
+                        controller.setSystemBarsAppearance(0,
+                                WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS
+                                        | WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS);
+                    }
+                } else {
+                    View decor = window.getDecorView();
+                    if (decor != null) {
+                        decor.setSystemUiVisibility(
+                                View.SYSTEM_UI_FLAG_LAYOUT_STABLE
+                                        | View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN
+                                        | View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION);
+                    }
+                }
+            } catch (Throwable ignored) {
+                // Ignore OEM-specific system bar styling quirks.
             }
-        } else {
-            window.getDecorView().setSystemUiVisibility(
-                    View.SYSTEM_UI_FLAG_LAYOUT_STABLE
-                            | View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN
-                            | View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION);
-        }
+        });
     }
 
     @SuppressWarnings("deprecation")
     private void applyWindowInsets(final View root) {
+        if (root == null) return;
         final int baseLeft = root.getPaddingLeft();
         final int baseTop = root.getPaddingTop();
         final int baseRight = root.getPaddingRight();
         final int baseBottom = root.getPaddingBottom();
 
         root.setOnApplyWindowInsetsListener((v, insets) -> {
-            int left, top, right, bottom;
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                Insets bars = insets.getInsets(WindowInsets.Type.systemBars()
-                        | WindowInsets.Type.displayCutout());
-                left = bars.left;
-                top = bars.top;
-                right = bars.right;
-                bottom = bars.bottom;
-            } else {
-                left = insets.getSystemWindowInsetLeft();
-                top = insets.getSystemWindowInsetTop();
-                right = insets.getSystemWindowInsetRight();
-                bottom = insets.getSystemWindowInsetBottom();
+            if (insets == null) return null;
+            int left = 0, top = 0, right = 0, bottom = 0;
+            try {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                    Insets bars = insets.getInsets(WindowInsets.Type.systemBars()
+                            | WindowInsets.Type.displayCutout());
+                    if (bars != null) {
+                        left = bars.left;
+                        top = bars.top;
+                        right = bars.right;
+                        bottom = bars.bottom;
+                    }
+                } else {
+                    left = insets.getSystemWindowInsetLeft();
+                    top = insets.getSystemWindowInsetTop();
+                    right = insets.getSystemWindowInsetRight();
+                    bottom = insets.getSystemWindowInsetBottom();
+                }
+                v.setPadding(baseLeft + left, baseTop + top, baseRight + right, baseBottom + bottom);
+            } catch (Throwable ignored) {
             }
-            v.setPadding(baseLeft + left, baseTop + top, baseRight + right, baseBottom + bottom);
             return insets;
         });
     }
@@ -533,7 +581,7 @@ public class MainActivity extends Activity {
     private void showHistoryDialog() {
         final List<HistoryStore.Entry> entries = historyStore.getAll();
         if (entries.isEmpty()) {
-            new AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+            new AlertDialog.Builder(this, android.R.style.Theme_Material_Dialog_Alert)
                     .setTitle(R.string.history_title)
                     .setMessage(R.string.history_empty)
                     .setPositiveButton(android.R.string.ok, null)
@@ -547,7 +595,7 @@ public class MainActivity extends Activity {
             items[i] = e.expression + "  =  " + e.result;
         }
 
-        new AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+        new AlertDialog.Builder(this, android.R.style.Theme_Material_Dialog_Alert)
                 .setTitle(R.string.history_title)
                 .setItems(items, (dialog, which) -> {
                     HistoryStore.Entry picked = entries.get(which);
