@@ -38,14 +38,16 @@ public final class SecureKeyStore {
     private static final String PREF_DEFAULT_MODEL = "default_model";
     private static final String PREF_SYSTEM_PROMPT = "system_prompt";
     private static final String PREF_CACHED_MODELS = "cached_models_json";
+    private static final String PREF_MODELS_UPDATED_AT = "cached_models_updated_at";
     private static final String PREF_REASONING_EFFORT = "reasoning_effort";
     private static final String PREF_FREE_ONLY = "models_free_only";
 
-    public static final String FALLBACK_DEFAULT_MODEL = "anthropic/claude-sonnet-4";
+    public static final String FALLBACK_DEFAULT_MODEL = "openrouter/free";
     public static final String REASONING_OFF = "off";
     public static final String REASONING_LOW = "low";
     public static final String REASONING_MEDIUM = "medium";
     public static final String REASONING_HIGH = "high";
+    public static final String DEFAULT_REASONING_EFFORT = REASONING_MEDIUM;
 
     private final SharedPreferences prefs;
 
@@ -123,16 +125,18 @@ public final class SecureKeyStore {
     }
 
     public String getReasoningEffort() {
-        String e = prefs.getString(PREF_REASONING_EFFORT, REASONING_OFF);
-        if (REASONING_LOW.equals(e) || REASONING_MEDIUM.equals(e) || REASONING_HIGH.equals(e)) {
+        String e = prefs.getString(PREF_REASONING_EFFORT, DEFAULT_REASONING_EFFORT);
+        if (REASONING_OFF.equals(e) || REASONING_LOW.equals(e)
+                || REASONING_MEDIUM.equals(e) || REASONING_HIGH.equals(e)) {
             return e;
         }
-        return REASONING_OFF;
+        return DEFAULT_REASONING_EFFORT;
     }
 
     public void setReasoningEffort(String effort) {
-        String normalized = REASONING_OFF;
-        if (REASONING_LOW.equals(effort) || REASONING_MEDIUM.equals(effort) || REASONING_HIGH.equals(effort)) {
+        String normalized = DEFAULT_REASONING_EFFORT;
+        if (REASONING_OFF.equals(effort) || REASONING_LOW.equals(effort)
+                || REASONING_MEDIUM.equals(effort) || REASONING_HIGH.equals(effort)) {
             normalized = effort;
         }
         prefs.edit().putString(PREF_REASONING_EFFORT, normalized).apply();
@@ -144,6 +148,10 @@ public final class SecureKeyStore {
 
     public void setModelsFreeOnly(boolean freeOnly) {
         prefs.edit().putBoolean(PREF_FREE_ONLY, freeOnly).apply();
+    }
+
+    public long getModelsUpdatedAt() {
+        return prefs.getLong(PREF_MODELS_UPDATED_AT, 0L);
     }
 
     public String getSystemPrompt() {
@@ -169,7 +177,10 @@ public final class SecureKeyStore {
             } catch (JSONException ignored) {
             }
         }
-        prefs.edit().putString(PREF_CACHED_MODELS, arr.toString()).apply();
+        prefs.edit()
+                .putString(PREF_CACHED_MODELS, arr.toString())
+                .putLong(PREF_MODELS_UPDATED_AT, System.currentTimeMillis())
+                .apply();
     }
 
     public List<Models.ModelInfo> getCachedModels() {

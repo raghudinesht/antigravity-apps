@@ -132,6 +132,8 @@ public final class OpenChatUnitTests {
         assertEq("mask full", "sk-or-v••••••••9xyz", ChatHelpers.maskApiKey("sk-or-v1-abcdef123456789xyz"));
 
         assertEq("model claude", "Claude Sonnet 4", ChatHelpers.shortModelName("anthropic/claude-sonnet-4"));
+        assertEq("model or free", "OpenRouter Free", ChatHelpers.shortModelName("openrouter/free"));
+        assertEq("model or auto", "OpenRouter Auto", ChatHelpers.shortModelName("openrouter/auto"));
         assertEq("model gpt", "GPT 4o Mini", ChatHelpers.shortModelName("openai/gpt-4o-mini"));
         assertEq("model free strip", "Llama 3.3 70b Instruct", ChatHelpers.shortModelName("meta-llama/llama-3.3-70b-instruct:free"));
 

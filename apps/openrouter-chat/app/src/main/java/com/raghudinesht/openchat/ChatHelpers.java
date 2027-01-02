@@ -93,6 +93,8 @@ public final class ChatHelpers {
     public static String shortModelName(String modelId) {
         if (modelId == null || modelId.trim().isEmpty()) return "Select model";
         String s = modelId.trim();
+        if ("openrouter/free".equalsIgnoreCase(s)) return "OpenRouter Free";
+        if ("openrouter/auto".equalsIgnoreCase(s)) return "OpenRouter Auto";
         int slash = s.indexOf('/');
         if (slash >= 0 && slash + 1 < s.length()) {
             s = s.substring(slash + 1);

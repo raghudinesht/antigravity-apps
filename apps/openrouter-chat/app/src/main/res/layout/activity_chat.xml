@@ -61,7 +61,7 @@
                             android:fontFamily="sans-serif-medium"
                             android:maxLines="1"
                             android:maxWidth="196dp"
-                            android:text="Claude Sonnet 4"
+                            android:text="OpenRouter Free"
                             android:textColor="@color/text_primary"
                             android:textSize="13.5sp" />
 

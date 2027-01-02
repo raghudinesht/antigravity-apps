@@ -225,7 +225,7 @@
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
                     android:layout_marginTop="4dp"
-                    android:text="Tap the model chip at the top of the chat screen to switch models, search, filter free models, or refresh from OpenRouter."
+                    android:text="Tap the model chip at the top of the chat screen to switch models, search, or filter free models. The catalog refreshes automatically in the background."
                     android:textColor="@color/text_muted"
                     android:textSize="12sp" />
 
@@ -416,7 +416,7 @@
                 android:layout_height="wrap_content"
                 android:layout_marginTop="18dp"
                 android:gravity="center"
-                android:text="OpenChat v1.1.0  •  Local-first OpenRouter client"
+                android:text="OpenChat v1.2.0  •  Local-first OpenRouter client"
                 android:textColor="@color/text_muted"
                 android:textSize="11.5sp" />
         </LinearLayout>

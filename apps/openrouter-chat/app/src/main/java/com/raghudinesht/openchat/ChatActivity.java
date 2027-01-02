@@ -41,6 +41,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 public class ChatActivity extends Activity {
 
@@ -48,8 +49,18 @@ public class ChatActivity extends Activity {
     private static final String STATE_MODEL_ID = "state_model_id";
     private static final String STATE_DRAFT = "state_draft";
 
+    private static final long MODEL_STALE_ON_LAUNCH_MS = 6L * 3_600_000L; // 6 hours
+    private static final long MODEL_STALE_ON_PICKER_MS = 5L * 60_000L;    // 5 minutes
+
+    private interface ModelRefreshListener {
+        void onUpdated(List<Models.ModelInfo> newModels);
+        void onFinished();
+    }
+
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
     private final Choreographer choreographer = Choreographer.getInstance();
+    private final AtomicBoolean modelRefreshInFlight = new AtomicBoolean(false);
+    private final List<ModelRefreshListener> modelRefreshListeners = new ArrayList<>();
 
     private SecureKeyStore keyStore;
     private ChatDatabase db;
@@ -213,6 +224,8 @@ public class ChatActivity extends Activity {
                 showWelcomeState();
             }
             refreshDrawerHistory("");
+            // Silently refresh OpenRouter model catalog in the background on launch if stale.
+            maybeRefreshModelsSilently(MODEL_STALE_ON_LAUNCH_MS, null);
         } catch (Throwable t) {
             showFatalStartupError(t);
         }
@@ -1408,11 +1421,64 @@ public class ChatActivity extends Activity {
                 .show();
     }
 
-    // --- Model Picker Dialog ---
+    // --- Model Picker Dialog (Stale-While-Revalidate, zero manual refresh button) ---
+
+    private void maybeRefreshModelsSilently(long maxAgeMs, ModelRefreshListener listener) {
+        if (listener != null) {
+            modelRefreshListeners.add(listener);
+        }
+        long age = System.currentTimeMillis() - keyStore.getModelsUpdatedAt();
+        boolean needsFetch = keyStore.getModelsUpdatedAt() == 0L || age >= maxAgeMs;
+        if (!needsFetch) {
+            if (listener != null && !modelRefreshInFlight.get()) {
+                listener.onFinished();
+                modelRefreshListeners.remove(listener);
+            }
+            return;
+        }
+        if (!modelRefreshInFlight.compareAndSet(false, true)) {
+            return;
+        }
+        final String apiKey = keyStore.getApiKey();
+        new Thread(() -> {
+            final OpenRouterClient.ApiResult<List<Models.ModelInfo>> res = OpenRouterClient.fetchModels(apiKey);
+            mainHandler.post(() -> {
+                modelRefreshInFlight.set(false);
+                if (res.ok && res.data != null && !res.data.isEmpty()) {
+                    keyStore.saveCachedModels(res.data);
+                    List<ModelRefreshListener> listenersCopy = new ArrayList<>(modelRefreshListeners);
+                    for (ModelRefreshListener l : listenersCopy) {
+                        l.onUpdated(res.data);
+                    }
+                }
+                List<ModelRefreshListener> doneCopy = new ArrayList<>(modelRefreshListeners);
+                modelRefreshListeners.clear();
+                for (ModelRefreshListener l : doneCopy) {
+                    l.onFinished();
+                }
+            });
+        }).start();
+    }
+
+    private static String modelCatalogFingerprint(List<Models.ModelInfo> list) {
+        if (list == null || list.isEmpty()) return "0";
+        StringBuilder sb = new StringBuilder();
+        sb.append(list.size()).append(':');
+        sb.append(list.get(0).id).append(':');
+        sb.append(list.get(list.size() - 1).id).append(':');
+        int step = Math.max(1, list.size() / 16);
+        for (int i = 0; i < list.size(); i += step) {
+            Models.ModelInfo m = list.get(i);
+            sb.append(m.id).append(m.isFree ? '1' : '0').append(',');
+        }
+        return sb.toString();
+    }
 
     private void showModelPickerDialog() {
         final List<Models.ModelInfo> allModels = new ArrayList<>(keyStore.getCachedModels());
+        final String[] currentFingerprint = {modelCatalogFingerprint(allModels)};
         final boolean[] freeOnly = {keyStore.isModelsFreeOnly()};
+        final boolean[] dialogDismissed = {false};
 
         LinearLayout root = new LinearLayout(this);
         root.setOrientation(LinearLayout.VERTICAL);
@@ -1447,17 +1513,15 @@ public class ChatActivity extends Activity {
         View spacer = new View(this);
         bar.addView(spacer, new LinearLayout.LayoutParams(0, 1, 1f));
 
-        final TextView refreshBtn = new TextView(this);
-        refreshBtn.setText("Refresh live list");
-        refreshBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f);
-        refreshBtn.setTextColor(getColor(R.color.accent));
-        refreshBtn.setBackgroundResource(R.drawable.bg_icon_btn);
-        refreshBtn.setPadding(dp(10), dp(6), dp(10), dp(6));
-        bar.addView(refreshBtn);
+        final TextView statusLabel = new TextView(this);
+        statusLabel.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f);
+        statusLabel.setTextColor(getColor(R.color.text_muted));
+        statusLabel.setPadding(dp(6), dp(4), dp(4), dp(4));
+        bar.addView(statusLabel);
         root.addView(bar, barLp);
 
-        ScrollView scroll = new ScrollView(this);
-        int maxH = Math.round(getResources().getDisplayMetrics().heightPixels * 0.45f);
+        final ScrollView scroll = new ScrollView(this);
+        int maxH = Math.round(getResources().getDisplayMetrics().heightPixels * 0.46f);
         final LinearLayout listContainer = new LinearLayout(this);
         listContainer.setOrientation(LinearLayout.VERTICAL);
         scroll.addView(listContainer);
@@ -1468,6 +1532,19 @@ public class ChatActivity extends Activity {
                 .setView(root)
                 .setNegativeButton("Close", null)
                 .create();
+
+        final Runnable updateCountLabel = () -> {
+            if (modelRefreshInFlight.get()) {
+                statusLabel.setText("Updating…");
+            } else {
+                int matchCount = 0;
+                for (Models.ModelInfo m : allModels) {
+                    if (freeOnly[0] && !m.isFree) continue;
+                    matchCount++;
+                }
+                statusLabel.setText(matchCount + (freeOnly[0] ? " free" : " models"));
+            }
+        };
 
         final Runnable renderModels = () -> {
             listContainer.removeAllViews();
@@ -1481,7 +1558,7 @@ public class ChatActivity extends Activity {
                         && !m.name.toLowerCase(Locale.US).contains(q)) {
                     continue;
                 }
-                if (shown >= 120) break;
+                if (shown >= 150) break;
                 shown++;
 
                 boolean selected = m.id.equals(currentModelId);
@@ -1568,6 +1645,7 @@ public class ChatActivity extends Activity {
                 empty.setPadding(dp(10), dp(16), dp(10), dp(16));
                 listContainer.addView(empty);
             }
+            updateCountLabel.run();
         };
 
         freeChip.setOnClickListener(v -> {
@@ -1578,26 +1656,42 @@ public class ChatActivity extends Activity {
             renderModels.run();
         });
 
-        refreshBtn.setOnClickListener(v -> {
-            refreshBtn.setText("Loading…");
-            refreshBtn.setEnabled(false);
-            final String apiKey = keyStore.getApiKey();
-            new Thread(() -> {
-                final OpenRouterClient.ApiResult<List<Models.ModelInfo>> res = OpenRouterClient.fetchModels(apiKey);
-                mainHandler.post(() -> {
-                    refreshBtn.setText("Refresh live list");
-                    refreshBtn.setEnabled(true);
-                    if (res.ok && res.data != null && !res.data.isEmpty()) {
-                        keyStore.saveCachedModels(res.data);
-                        allModels.clear();
-                        allModels.addAll(res.data);
-                        renderModels.run();
-                        Toast.makeText(this, "Loaded " + res.data.size() + " models", Toast.LENGTH_SHORT).show();
-                    } else {
-                        Toast.makeText(this, res.error != null ? res.error : "Failed to load models", Toast.LENGTH_SHORT).show();
-                    }
-                });
-            }).start();
+        final ModelRefreshListener refreshListener = new ModelRefreshListener() {
+            @Override
+            public void onUpdated(final List<Models.ModelInfo> newModels) {
+                if (dialogDismissed[0] || !dialog.isShowing()) return;
+                String newFp = modelCatalogFingerprint(newModels);
+                if (newFp.equals(currentFingerprint[0])) return;
+                currentFingerprint[0] = newFp;
+                final int savedScrollY = scroll.getScrollY();
+
+                // Smooth cross-fade replacing the cached list with fresh data.
+                listContainer.animate().cancel();
+                listContainer.animate()
+                        .alpha(0f)
+                        .setDuration(90)
+                        .withEndAction(() -> {
+                            if (dialogDismissed[0]) return;
+                            allModels.clear();
+                            allModels.addAll(newModels);
+                            renderModels.run();
+                            scroll.post(() -> scroll.scrollTo(0, savedScrollY));
+                            listContainer.animate().alpha(1f).setDuration(160).start();
+                        })
+                        .start();
+            }
+
+            @Override
+            public void onFinished() {
+                if (!dialogDismissed[0]) {
+                    updateCountLabel.run();
+                }
+            }
+        };
+
+        dialog.setOnDismissListener(d -> {
+            dialogDismissed[0] = true;
+            modelRefreshListeners.remove(refreshListener);
         });
 
         search.addTextChangedListener(new TextWatcher() {
@@ -1610,6 +1704,10 @@ public class ChatActivity extends Activity {
 
         renderModels.run();
         dialog.show();
+
+        // Trigger silent stale-while-revalidate refresh without blocking the dialog.
+        maybeRefreshModelsSilently(MODEL_STALE_ON_PICKER_MS, refreshListener);
+        updateCountLabel.run();
     }
 
     private void selectModel(String modelId) {
