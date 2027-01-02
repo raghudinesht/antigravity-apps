@@ -1,0 +1,37 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Claude-inspired warm editorial dark palette -->
+    <color name="bg_canvas">#141413</color>
+    <color name="bg_drawer">#191917</color>
+    <color name="bg_surface">#1F1F1D</color>
+    <color name="bg_surface_alt">#262522</color>
+    <color name="bg_user_bubble">#2B2A27</color>
+    <color name="bg_code">#0E0E0D</color>
+    <color name="bg_code_header">#1B1B19</color>
+    <color name="inline_code_bg">#282723</color>
+
+    <color name="border_subtle">#302F2B</color>
+    <color name="border_strong">#3E3D38</color>
+    <color name="scrim">#A6000000</color>
+    <color name="ripple_light">#22FFFFFF</color>
+
+    <!-- Warm terracotta clay accent -->
+    <color name="accent">#D97757</color>
+    <color name="accent_pressed">#C46546</color>
+    <color name="accent_soft">#2B201C</color>
+    <color name="accent_border">#5A3629</color>
+
+    <!-- Warm ivory typography -->
+    <color name="text_primary">#F5F4EF</color>
+    <color name="text_secondary">#ABA89F</color>
+    <color name="text_muted">#737067</color>
+    <color name="text_code">#E8E4D9</color>
+
+    <!-- Status colors -->
+    <color name="status_ok">#6BBF8E</color>
+    <color name="status_error">#E06C65</color>
+    <color name="bg_error">#2A1A19</color>
+    <color name="border_error">#5C2F2C</color>
+    <color name="btn_disabled">#353430</color>
+    <color name="btn_danger_bg">#2E1B1A</color>
+</resources>

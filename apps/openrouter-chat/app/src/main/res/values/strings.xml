@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">OpenChat</string>
+    <string name="composer_hint">Reply to OpenChat…</string>
+    <string name="search_chats_hint">Search chats…</string>
+    <string name="new_chat">New chat</string>
+    <string name="settings_title">Settings</string>
+    <string name="api_key_hint">sk-or-v1-…</string>
+    <string name="system_prompt_hint">Optional instructions sent with every chat (e.g., Be concise and practical)</string>
+    <string name="privacy_note">Stored locally using Android Keystore AES-256 encryption. Backups are disabled. Requests only go to openrouter.ai.</string>
+    <string name="offline_note">100% offline except OpenRouter API calls. No analytics, accounts, or cloud sync.</string>
+</resources>

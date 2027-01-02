@@ -1,0 +1,208 @@
+package com.raghudinesht.openchat;
+
+import android.content.Context;
+import android.content.SharedPreferences;
+import android.security.keystore.KeyGenParameterSpec;
+import android.security.keystore.KeyProperties;
+import android.util.Base64;
+
+import org.json.JSONArray;
+import org.json.JSONException;
+import org.json.JSONObject;
+
+import java.nio.charset.StandardCharsets;
+import java.security.KeyStore;
+import java.util.ArrayList;
+import java.util.List;
+
+import javax.crypto.Cipher;
+import javax.crypto.KeyGenerator;
+import javax.crypto.SecretKey;
+import javax.crypto.spec.GCMParameterSpec;
+
+/**
+ * Local-only encrypted API key storage backed by Android Keystore (AES-256-GCM),
+ * plus local app preferences (default model, optional system prompt, cached models).
+ * Nothing is ever backed up or sent anywhere except openrouter.ai on user requests.
+ */
+public final class SecureKeyStore {
+
+    private static final String PREFS_NAME = "openchat_local_store";
+    private static final String KEY_ALIAS = "openchat_openrouter_key_v1";
+    private static final String ANDROID_KEYSTORE = "AndroidKeyStore";
+    private static final String TRANSFORMATION = "AES/GCM/NoPadding";
+    private static final int GCM_TAG_BITS = 128;
+    private static final int GCM_IV_LEN = 12;
+
+    private static final String PREF_API_KEY_ENC = "api_key_enc";
+    private static final String PREF_DEFAULT_MODEL = "default_model";
+    private static final String PREF_SYSTEM_PROMPT = "system_prompt";
+    private static final String PREF_CACHED_MODELS = "cached_models_json";
+
+    public static final String FALLBACK_DEFAULT_MODEL = "anthropic/claude-sonnet-4";
+
+    private final SharedPreferences prefs;
+
+    public SecureKeyStore(Context context) {
+        this.prefs = context.getApplicationContext()
+                .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE);
+    }
+
+    public boolean hasApiKey() {
+        String key = getApiKey();
+        return key != null && !key.trim().isEmpty();
+    }
+
+    public synchronized boolean saveApiKey(String rawKey) {
+        if (rawKey == null || rawKey.trim().isEmpty()) {
+            clearApiKey();
+            return true;
+        }
+        String trimmed = rawKey.trim();
+        try {
+            SecretKey secretKey = getOrCreateKey();
+            Cipher cipher = Cipher.getInstance(TRANSFORMATION);
+            cipher.init(Cipher.ENCRYPT_MODE, secretKey);
+            byte[] iv = cipher.getIV();
+            byte[] ciphertext = cipher.doFinal(trimmed.getBytes(StandardCharsets.UTF_8));
+
+            byte[] combined = new byte[iv.length + ciphertext.length];
+            System.arraycopy(iv, 0, combined, 0, iv.length);
+            System.arraycopy(ciphertext, 0, combined, iv.length, ciphertext.length);
+
+            String encoded = Base64.encodeToString(combined, Base64.NO_WRAP);
+            prefs.edit().putString(PREF_API_KEY_ENC, encoded).apply();
+            return true;
+        } catch (Throwable ignored) {
+            // Do not silently fall back to plaintext storage.
+            return false;
+        }
+    }
+
+    public synchronized String getApiKey() {
+        String encoded = prefs.getString(PREF_API_KEY_ENC, null);
+        if (encoded == null || encoded.isEmpty()) return "";
+        try {
+            byte[] combined = Base64.decode(encoded, Base64.NO_WRAP);
+            if (combined.length <= GCM_IV_LEN) return "";
+
+            byte[] iv = new byte[GCM_IV_LEN];
+            byte[] ciphertext = new byte[combined.length - GCM_IV_LEN];
+            System.arraycopy(combined, 0, iv, 0, GCM_IV_LEN);
+            System.arraycopy(combined, GCM_IV_LEN, ciphertext, 0, ciphertext.length);
+
+            SecretKey secretKey = getExistingKey();
+            if (secretKey == null) return "";
+
+            Cipher cipher = Cipher.getInstance(TRANSFORMATION);
+            cipher.init(Cipher.DECRYPT_MODE, secretKey, new GCMParameterSpec(GCM_TAG_BITS, iv));
+            byte[] plain = cipher.doFinal(ciphertext);
+            return new String(plain, StandardCharsets.UTF_8);
+        } catch (Throwable ignored) {
+            return "";
+        }
+    }
+
+    public synchronized void clearApiKey() {
+        prefs.edit().remove(PREF_API_KEY_ENC).apply();
+    }
+
+    public String getDefaultModel() {
+        String m = prefs.getString(PREF_DEFAULT_MODEL, FALLBACK_DEFAULT_MODEL);
+        return (m == null || m.trim().isEmpty()) ? FALLBACK_DEFAULT_MODEL : m.trim();
+    }
+
+    public void setDefaultModel(String modelId) {
+        if (modelId == null || modelId.trim().isEmpty()) return;
+        prefs.edit().putString(PREF_DEFAULT_MODEL, modelId.trim()).apply();
+    }
+
+    public String getSystemPrompt() {
+        String s = prefs.getString(PREF_SYSTEM_PROMPT, "");
+        return s == null ? "" : s;
+    }
+
+    public void setSystemPrompt(String prompt) {
+        prefs.edit().putString(PREF_SYSTEM_PROMPT, prompt == null ? "" : prompt.trim()).apply();
+    }
+
+    public void saveCachedModels(List<Models.ModelInfo> models) {
+        JSONArray arr = new JSONArray();
+        for (Models.ModelInfo m : models) {
+            JSONObject obj = new JSONObject();
+            try {
+                obj.put("id", m.id);
+                obj.put("name", m.name);
+                obj.put("free", m.isFree);
+                obj.put("ctx", m.contextLength);
+                obj.put("price", m.pricingSummary);
+                arr.put(obj);
+            } catch (JSONException ignored) {
+            }
+        }
+        prefs.edit().putString(PREF_CACHED_MODELS, arr.toString()).apply();
+    }
+
+    public List<Models.ModelInfo> getCachedModels() {
+        List<Models.ModelInfo> list = new ArrayList<>();
+        String raw = prefs.getString(PREF_CACHED_MODELS, null);
+        if (raw != null && !raw.isEmpty()) {
+            try {
+                JSONArray arr = new JSONArray(raw);
+                for (int i = 0; i < arr.length(); i++) {
+                    JSONObject obj = arr.optJSONObject(i);
+                    if (obj == null) continue;
+                    String id = obj.optString("id", "");
+                    if (id.isEmpty()) continue;
+                    list.add(new Models.ModelInfo(
+                            id,
+                            obj.optString("name", ChatHelpers.shortModelName(id)),
+                            obj.optBoolean("free", false),
+                            obj.optInt("ctx", 0),
+                            obj.optString("price", "")
+                    ));
+                }
+            } catch (JSONException ignored) {
+            }
+        }
+        if (list.isEmpty()) {
+            return curatedDefaultModels();
+        }
+        return list;
+    }
+
+    public static List<Models.ModelInfo> curatedDefaultModels() {
+        List<Models.ModelInfo> defaults = new ArrayList<>();
+        defaults.add(new Models.ModelInfo("openrouter/auto", "OpenRouter Auto", false, 200000, "Best match"));
+        defaults.add(new Models.ModelInfo("anthropic/claude-sonnet-4", "Claude Sonnet 4", false, 200000, "Balanced"));
+        defaults.add(new Models.ModelInfo("anthropic/claude-3.5-haiku", "Claude 3.5 Haiku", false, 200000, "Fast"));
+        defaults.add(new Models.ModelInfo("openai/gpt-4o-mini", "GPT-4o mini", false, 128000, "Fast"));
+        defaults.add(new Models.ModelInfo("google/gemini-2.5-flash", "Gemini 2.5 Flash", false, 1000000, "Fast"));
+        defaults.add(new Models.ModelInfo("deepseek/deepseek-chat-v3-0324:free", "DeepSeek V3 (free)", true, 128000, "FREE"));
+        defaults.add(new Models.ModelInfo("meta-llama/llama-3.3-70b-instruct:free", "Llama 3.3 70B (free)", true, 128000, "FREE"));
+        return defaults;
+    }
+
+    private SecretKey getExistingKey() throws Exception {
+        KeyStore ks = KeyStore.getInstance(ANDROID_KEYSTORE);
+        ks.load(null);
+        if (!ks.containsAlias(KEY_ALIAS)) return null;
+        return (SecretKey) ks.getKey(KEY_ALIAS, null);
+    }
+
+    private SecretKey getOrCreateKey() throws Exception {
+        SecretKey existing = getExistingKey();
+        if (existing != null) return existing;
+
+        KeyGenerator kg = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, ANDROID_KEYSTORE);
+        KeyGenParameterSpec spec = new KeyGenParameterSpec.Builder(
+                KEY_ALIAS,
+                KeyProperties.PURPOSE_ENCRYPT | KeyProperties.PURPOSE_DECRYPT)
+                .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
+                .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
+                .setKeySize(256)
+                .build();
+        kg.init(spec);
+        return kg.generateKey();
+    }
+}
