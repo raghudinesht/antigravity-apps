@@ -25,7 +25,7 @@ Signing keystores (`*.jks`, `*.keystore`) are always gitignored and never commit
 
 | App | Description | Source | Latest APK |
 | --- | --- | --- | --- |
-| **OpenChat** | Claude-inspired, offline-first OpenRouter chat (Android 13+) with encrypted local API key, smooth streaming, reasoning mode, integrated background Voice Chat Mode, swipeable SQLite history, and auto-updating model picker | [`apps/openrouter-chat/`](apps/openrouter-chat/) | [openrouter-chat-v1.4.0](https://github.com/raghudinesht/antigravity-apps/releases/tag/openrouter-chat-v1.4.0) |
+| **OpenChat** | Claude-inspired, offline-first OpenRouter chat (Android 13+) with encrypted local API key, smooth streaming, reasoning mode, flagship Voice Chat Mode (live orb + equalizer + zero-402 dual STT/TTS), swipeable SQLite history, and auto-updating model picker | [`apps/openrouter-chat/`](apps/openrouter-chat/) | [openrouter-chat-v1.5.0](https://github.com/raghudinesht/antigravity-apps/releases/tag/openrouter-chat-v1.5.0) |
 | **Calculator** | Dark-mode calculator with live preview, smart parentheses, history, and optional scientific mode | [`apps/calculator/`](apps/calculator/) | [calculator-v1.0.1](https://github.com/raghudinesht/antigravity-apps/releases/tag/calculator-v1.0.1) |
 
 ## Building an App Locally

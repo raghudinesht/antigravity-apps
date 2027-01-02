@@ -42,6 +42,7 @@ public final class SecureKeyStore {
     private static final String PREF_REASONING_EFFORT = "reasoning_effort";
     private static final String PREF_FREE_ONLY = "models_free_only";
     private static final String PREF_VOICE_ENGINE = "voice_engine";
+    private static final String PREF_VOICE_STT_ENGINE = "voice_stt_engine";
     private static final String PREF_VOICE_WAKE_PHRASE = "voice_wake_phrase";
     private static final String PREF_VOICE_STT_MODEL = "voice_stt_model";
     private static final String PREF_VOICE_TTS_MODEL = "voice_tts_model";
@@ -171,6 +172,16 @@ public final class SecureKeyStore {
     public void setVoiceEngine(String engine) {
         prefs.edit().putString(PREF_VOICE_ENGINE,
                 VOICE_ENGINE_DEVICE.equals(engine) ? VOICE_ENGINE_DEVICE : VOICE_ENGINE_OPENROUTER).apply();
+    }
+
+    public String getVoiceSttEngine() {
+        String v = prefs.getString(PREF_VOICE_STT_ENGINE, VOICE_ENGINE_DEVICE);
+        return VOICE_ENGINE_OPENROUTER.equals(v) ? VOICE_ENGINE_OPENROUTER : VOICE_ENGINE_DEVICE;
+    }
+
+    public void setVoiceSttEngine(String engine) {
+        prefs.edit().putString(PREF_VOICE_STT_ENGINE,
+                VOICE_ENGINE_OPENROUTER.equals(engine) ? VOICE_ENGINE_OPENROUTER : VOICE_ENGINE_DEVICE).apply();
     }
 
     public boolean isVoiceWakePhraseEnabled() {

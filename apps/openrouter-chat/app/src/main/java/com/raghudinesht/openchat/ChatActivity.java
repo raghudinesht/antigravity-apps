@@ -88,20 +88,31 @@ public class ChatActivity extends Activity implements VoiceCallService.Listener 
     private View offlineKeyHint;
     private ImageButton btnScrollBottom;
 
-    // Integrated Voice Chat Dock UI
+    // Integrated Voice Chat Sheet & Focus Mode UI
     private View voiceDock;
-    private TextView tvVoiceError;
-    private View voiceOrb;
-    private View voiceOrbRing;
+    private TextView tvVoiceNotice;
+    private VoiceOrbView voiceOrb;
+    private VoiceWaveformView voiceWaveform;
     private TextView tvVoiceStatus;
     private TextView tvVoiceChatLabel;
-    private View voiceMicFill;
+    private TextView tvVoicePartial;
     private View btnVoiceMute;
     private ImageView ivVoiceMute;
     private TextView tvVoiceMuteLabel;
     private View btnVoiceSend;
     private View btnVoiceInterrupt;
-    private Runnable voicePulseAnimator = null;
+
+    private View voiceFocusOverlay;
+    private VoiceOrbView focusVoiceOrb;
+    private VoiceWaveformView focusVoiceWaveform;
+    private TextView tvFocusStatus;
+    private TextView tvFocusChatLabel;
+    private TextView tvFocusPartial;
+    private TextView tvFocusNotice;
+    private ImageButton btnFocusMute;
+    private TextView tvFocusMuteLabel;
+    private ImageButton btnFocusAction;
+    private TextView tvFocusActionLabel;
     private VoiceCallService.State lastVoiceState = VoiceCallService.State.IDLE;
 
     // Drawer Views
@@ -280,7 +291,7 @@ public class ChatActivity extends Activity implements VoiceCallService.Listener 
     protected void onPause() {
         super.onPause();
         // Detach UI callbacks when hidden; VoiceCallService keeps running in background!
-        stopVoicePulseAnimation();
+        setVoiceVisualsAnimating(false);
         VoiceCallService.setListener(null);
     }
 
@@ -305,7 +316,7 @@ public class ChatActivity extends Activity implements VoiceCallService.Listener 
     protected void onDestroy() {
         stopTypingAnimation();
         stopThinkingTimer();
-        stopVoicePulseAnimation();
+        setVoiceVisualsAnimating(false);
         VoiceCallService.setListener(null);
         if (frameCallbackActive) {
             choreographer.removeFrameCallback(streamFrameCallback);
@@ -321,6 +332,10 @@ public class ChatActivity extends Activity implements VoiceCallService.Listener 
     @SuppressWarnings("deprecation")
     @Override
     public void onBackPressed() {
+        if (voiceFocusOverlay != null && voiceFocusOverlay.getVisibility() == View.VISIBLE) {
+            hideVoiceFocusOverlay();
+            return;
+        }
         if (rootLayout != null && rootLayout.isDrawerOpen()) {
             rootLayout.close();
             return;
@@ -360,17 +375,29 @@ public class ChatActivity extends Activity implements VoiceCallService.Listener 
         btnScrollBottom = findViewById(R.id.btn_scroll_bottom);
 
         voiceDock = findViewById(R.id.voice_dock);
-        tvVoiceError = findViewById(R.id.tv_voice_error);
+        tvVoiceNotice = findViewById(R.id.tv_voice_notice);
         voiceOrb = findViewById(R.id.voice_orb);
-        voiceOrbRing = findViewById(R.id.voice_orb_ring);
+        voiceWaveform = findViewById(R.id.voice_waveform);
         tvVoiceStatus = findViewById(R.id.tv_voice_status);
         tvVoiceChatLabel = findViewById(R.id.tv_voice_chat_label);
-        voiceMicFill = findViewById(R.id.voice_mic_fill);
+        tvVoicePartial = findViewById(R.id.tv_voice_partial);
         btnVoiceMute = findViewById(R.id.btn_voice_mute);
         ivVoiceMute = findViewById(R.id.iv_voice_mute);
         tvVoiceMuteLabel = findViewById(R.id.tv_voice_mute_label);
         btnVoiceSend = findViewById(R.id.btn_voice_send);
         btnVoiceInterrupt = findViewById(R.id.btn_voice_interrupt);
+
+        voiceFocusOverlay = findViewById(R.id.voice_focus_overlay);
+        focusVoiceOrb = findViewById(R.id.focus_voice_orb);
+        focusVoiceWaveform = findViewById(R.id.focus_voice_waveform);
+        tvFocusStatus = findViewById(R.id.tv_focus_status);
+        tvFocusChatLabel = findViewById(R.id.tv_focus_chat_label);
+        tvFocusPartial = findViewById(R.id.tv_focus_partial);
+        tvFocusNotice = findViewById(R.id.tv_focus_notice);
+        btnFocusMute = findViewById(R.id.btn_focus_mute);
+        tvFocusMuteLabel = findViewById(R.id.tv_focus_mute_label);
+        btnFocusAction = findViewById(R.id.btn_focus_action);
+        tvFocusActionLabel = findViewById(R.id.tv_focus_action_label);
 
         View overlay = findViewById(R.id.drawer_overlay);
         View scrim = findViewById(R.id.drawer_scrim);
@@ -422,7 +449,28 @@ public class ChatActivity extends Activity implements VoiceCallService.Listener 
             onVoiceModeClicked();
         });
 
+        findViewById(R.id.btn_voice_expand).setOnClickListener(v -> {
+            haptic(v);
+            showVoiceFocusOverlay();
+        });
+
+        findViewById(R.id.btn_focus_collapse).setOnClickListener(v -> {
+            haptic(v);
+            hideVoiceFocusOverlay();
+        });
+
+        findViewById(R.id.btn_focus_new_chat).setOnClickListener(v -> {
+            haptic(v);
+            startNewChat();
+            Toast.makeText(this, "Started new voice chat", Toast.LENGTH_SHORT).show();
+        });
+
         btnVoiceMute.setOnClickListener(v -> {
+            haptic(v);
+            sendVoiceServiceAction(VoiceCallService.ACTION_TOGGLE_MUTE);
+        });
+
+        btnFocusMute.setOnClickListener(v -> {
             haptic(v);
             sendVoiceServiceAction(VoiceCallService.ACTION_TOGGLE_MUTE);
         });
@@ -437,7 +485,22 @@ public class ChatActivity extends Activity implements VoiceCallService.Listener 
             sendVoiceServiceAction(VoiceCallService.ACTION_INTERRUPT);
         });
 
+        btnFocusAction.setOnClickListener(v -> {
+            haptic(v);
+            boolean busy = lastVoiceState == VoiceCallService.State.TRANSCRIBING
+                    || lastVoiceState == VoiceCallService.State.THINKING
+                    || lastVoiceState == VoiceCallService.State.SPEAKING;
+            sendVoiceServiceAction(busy
+                    ? VoiceCallService.ACTION_INTERRUPT
+                    : VoiceCallService.ACTION_COMMIT_UTTERANCE);
+        });
+
         findViewById(R.id.btn_voice_end).setOnClickListener(v -> {
+            haptic(v);
+            sendVoiceServiceAction(VoiceCallService.ACTION_STOP);
+        });
+
+        findViewById(R.id.btn_focus_end).setOnClickListener(v -> {
             haptic(v);
             sendVoiceServiceAction(VoiceCallService.ACTION_STOP);
         });
@@ -1826,7 +1889,7 @@ public class ChatActivity extends Activity implements VoiceCallService.Listener 
         Toast.makeText(this, "Using " + ChatHelpers.shortModelName(modelId), Toast.LENGTH_SHORT).show();
     }
 
-    // --- Integrated Background Voice Chat Mode ---
+    // --- Integrated Voice Chat Sheet & Expandable Focus Mode ---
 
     private void onVoiceModeClicked() {
         if (!keyStore.hasApiKey()) {
@@ -1861,8 +1924,10 @@ public class ChatActivity extends Activity implements VoiceCallService.Listener 
                 .putExtra(VoiceCallService.EXTRA_MODEL_ID, currentModelId);
         startForegroundService(startIntent);
         showVoiceDock();
-        tvVoiceStatus.setText("Starting microphone…");
-        onErrorNotice("");
+        tvVoiceStatus.setText("Starting…");
+        tvFocusStatus.setText("Starting…");
+        onPartialTranscript("");
+        onNotice("", false);
         updateVoiceChatLabel();
     }
 
@@ -1883,29 +1948,68 @@ public class ChatActivity extends Activity implements VoiceCallService.Listener 
         if (voiceDock == null || composerOuter == null) return;
         hideKeyboard();
         composerOuter.setVisibility(View.GONE);
-        voiceDock.setVisibility(View.VISIBLE);
+        if (voiceDock.getVisibility() != View.VISIBLE) {
+            voiceDock.setAlpha(0f);
+            voiceDock.setTranslationY(dp(18));
+            voiceDock.setVisibility(View.VISIBLE);
+            voiceDock.animate().alpha(1f).translationY(0f).setDuration(220).start();
+        }
         voiceDock.post(this::positionScrollBottomFab);
+        setVoiceVisualsAnimating(true);
         updateVoiceChatLabel();
     }
 
     private void hideVoiceDock() {
         if (voiceDock == null || composerOuter == null) return;
-        stopVoicePulseAnimation();
+        hideVoiceFocusOverlay();
+        setVoiceVisualsAnimating(false);
         voiceDock.setVisibility(View.GONE);
         composerOuter.setVisibility(View.VISIBLE);
         composerOuter.post(this::positionScrollBottomFab);
     }
 
+    private void showVoiceFocusOverlay() {
+        if (voiceFocusOverlay == null) return;
+        hideKeyboard();
+        if (rootLayout != null) {
+            if (rootLayout.isDrawerOpen()) rootLayout.close();
+            rootLayout.setSwipeEnabled(false);
+        }
+        voiceFocusOverlay.setAlpha(0f);
+        voiceFocusOverlay.setVisibility(View.VISIBLE);
+        voiceFocusOverlay.animate().alpha(1f).setDuration(200).start();
+        setVoiceVisualsAnimating(true);
+        updateVoiceChatLabel();
+    }
+
+    private void hideVoiceFocusOverlay() {
+        if (voiceFocusOverlay == null || voiceFocusOverlay.getVisibility() != View.VISIBLE) return;
+        voiceFocusOverlay.setVisibility(View.GONE);
+        if (rootLayout != null) rootLayout.setSwipeEnabled(true);
+    }
+
+    private void setVoiceVisualsAnimating(boolean active) {
+        if (voiceOrb != null) voiceOrb.setAnimating(active && voiceDock != null && voiceDock.getVisibility() == View.VISIBLE);
+        if (voiceWaveform != null) voiceWaveform.setAnimating(active && voiceDock != null && voiceDock.getVisibility() == View.VISIBLE);
+        if (focusVoiceOrb != null) focusVoiceOrb.setAnimating(active && voiceFocusOverlay != null && voiceFocusOverlay.getVisibility() == View.VISIBLE);
+        if (focusVoiceWaveform != null) focusVoiceWaveform.setAnimating(active && voiceFocusOverlay != null && voiceFocusOverlay.getVisibility() == View.VISIBLE);
+    }
+
     private void updateVoiceChatLabel() {
-        if (tvVoiceChatLabel == null) return;
+        String dockText;
+        String focusText;
         if (currentConvId == null) {
-            tvVoiceChatLabel.setText("New voice chat · Stays active in background");
+            dockText = "New voice chat · Live in background";
+            focusText = "New voice chat";
         } else {
             Models.Conversation conv = db.getConversation(currentConvId);
             String title = (conv != null && conv.title != null && !conv.title.isEmpty())
                     ? conv.title : "Current chat";
-            tvVoiceChatLabel.setText("Continuing: " + title);
+            dockText = "Continuing: " + title;
+            focusText = "Continuing: " + title;
         }
+        if (tvVoiceChatLabel != null) tvVoiceChatLabel.setText(dockText);
+        if (tvFocusChatLabel != null) tvFocusChatLabel.setText(focusText);
     }
 
     private void syncVoiceUiState() {
@@ -1922,7 +2026,8 @@ public class ChatActivity extends Activity implements VoiceCallService.Listener 
         }
         showVoiceDock();
         onStateChanged(VoiceCallService.getCurrentState(), VoiceCallService.getCurrentStatusText());
-        onErrorNotice(VoiceCallService.getLastErrorNotice());
+        onPartialTranscript(VoiceCallService.getLastPartialTranscript());
+        onNotice(VoiceCallService.getLastNoticeMessage(), VoiceCallService.isLastNoticeError());
     }
 
     @Override
@@ -1930,73 +2035,97 @@ public class ChatActivity extends Activity implements VoiceCallService.Listener 
         lastVoiceState = state;
         String label = (statusText == null || statusText.isEmpty()) ? state.name() : statusText;
         tvVoiceStatus.setText(label);
+        tvFocusStatus.setText(label);
+
+        if (voiceOrb != null) voiceOrb.setState(state);
+        if (voiceWaveform != null) voiceWaveform.setState(state);
+        if (focusVoiceOrb != null) focusVoiceOrb.setState(state);
+        if (focusVoiceWaveform != null) focusVoiceWaveform.setState(state);
 
         boolean muted = VoiceCallService.isMuted() || state == VoiceCallService.State.MUTED;
         ivVoiceMute.setImageResource(muted ? R.drawable.ic_mic_off : R.drawable.ic_mic);
-        btnVoiceMute.setBackgroundResource(muted ? R.drawable.bg_think_chip_active : R.drawable.bg_btn_secondary);
+        btnVoiceMute.setBackgroundResource(muted ? R.drawable.bg_think_chip_active : R.drawable.bg_voice_pill_btn);
         tvVoiceMuteLabel.setText(muted ? "Unmute" : "Mute");
         tvVoiceMuteLabel.setTextColor(getColor(muted ? R.color.accent : R.color.text_primary));
+
+        btnFocusMute.setImageResource(muted ? R.drawable.ic_mic_off : R.drawable.ic_mic);
+        btnFocusMute.setBackgroundResource(muted ? R.drawable.bg_think_chip_active : R.drawable.bg_voice_pill_btn);
+        tvFocusMuteLabel.setText(muted ? "Unmute" : "Mute");
+
+        boolean busy = state == VoiceCallService.State.TRANSCRIBING
+                || state == VoiceCallService.State.THINKING
+                || state == VoiceCallService.State.SPEAKING;
 
         boolean canSend = !muted && (state == VoiceCallService.State.LISTENING || state == VoiceCallService.State.CAPTURING);
         btnVoiceSend.setAlpha(canSend ? 1.0f : 0.42f);
         btnVoiceSend.setEnabled(canSend);
 
-        boolean canInterrupt = state == VoiceCallService.State.TRANSCRIBING
-                || state == VoiceCallService.State.THINKING
-                || state == VoiceCallService.State.SPEAKING;
-        btnVoiceInterrupt.setAlpha(canInterrupt ? 1.0f : 0.42f);
-        btnVoiceInterrupt.setEnabled(canInterrupt);
+        btnVoiceInterrupt.setAlpha(busy ? 1.0f : 0.42f);
+        btnVoiceInterrupt.setEnabled(busy);
 
-        if (state == VoiceCallService.State.THINKING || state == VoiceCallService.State.TRANSCRIBING
-                || state == VoiceCallService.State.SPEAKING) {
-            voiceMicFill.setScaleX(0.02f);
-            startVoicePulseAnimation(state == VoiceCallService.State.SPEAKING ? 1.15f : 1.09f,
-                    state == VoiceCallService.State.SPEAKING ? 420L : 700L);
-        } else {
-            stopVoicePulseAnimation();
-            if (muted) {
-                voiceMicFill.setScaleX(0.02f);
-                voiceOrb.animate().scaleX(0.92f).scaleY(0.92f).alpha(0.45f).setDuration(180).start();
-                voiceOrbRing.animate().scaleX(0.90f).scaleY(0.90f).alpha(0.18f).setDuration(180).start();
-            } else {
-                voiceOrb.animate().alpha(1.0f).setDuration(180).start();
-                voiceOrbRing.animate().alpha(0.45f).setDuration(180).start();
-            }
+        if (btnFocusAction != null && tvFocusActionLabel != null) {
+            btnFocusAction.setImageResource(busy ? R.drawable.ic_stop : R.drawable.ic_send);
+            tvFocusActionLabel.setText(busy ? "Stop" : "Send");
+            btnFocusAction.setEnabled(!muted || busy);
+            btnFocusAction.setAlpha((!muted || busy) ? 1.0f : 0.42f);
         }
+
         updateVoiceChatLabel();
     }
 
     @Override
     public void onAmplitude(float level01, boolean speechDetected) {
-        if (voiceDock == null || voiceDock.getVisibility() != View.VISIBLE) return;
-        if (lastVoiceState != VoiceCallService.State.LISTENING
-                && lastVoiceState != VoiceCallService.State.CAPTURING) {
-            return;
-        }
-        float clamped = Math.max(0.02f, Math.min(1f, level01));
-        voiceMicFill.setPivotX(0f);
-        voiceMicFill.setScaleX(clamped);
-        voiceMicFill.setBackgroundColor(getColor(speechDetected ? R.color.status_ok : R.color.accent));
-
-        float orbScale = 1.0f + clamped * 0.20f;
-        float ringScale = 1.0f + clamped * 0.28f;
-        float ringAlpha = 0.30f + clamped * 0.55f;
-        voiceOrb.setScaleX(orbScale);
-        voiceOrb.setScaleY(orbScale);
-        voiceOrbRing.setScaleX(ringScale);
-        voiceOrbRing.setScaleY(ringScale);
-        voiceOrbRing.setAlpha(ringAlpha);
+        if (voiceOrb != null) voiceOrb.setAmplitude(level01, speechDetected);
+        if (voiceWaveform != null) voiceWaveform.setAmplitude(level01, speechDetected);
+        if (focusVoiceOrb != null) focusVoiceOrb.setAmplitude(level01, speechDetected);
+        if (focusVoiceWaveform != null) focusVoiceWaveform.setAmplitude(level01, speechDetected);
     }
 
     @Override
-    public void onErrorNotice(String errorMessage) {
-        if (tvVoiceError == null) return;
-        if (errorMessage == null || errorMessage.trim().isEmpty()) {
-            tvVoiceError.setVisibility(View.GONE);
-            tvVoiceError.setText("");
-        } else {
-            tvVoiceError.setText(errorMessage.trim());
-            tvVoiceError.setVisibility(View.VISIBLE);
+    public void onPartialTranscript(String partialText) {
+        boolean hasText = partialText != null && !partialText.trim().isEmpty();
+        if (tvVoicePartial != null) {
+            tvVoicePartial.setText(hasText ? "“" + partialText.trim() + "”" : "");
+            tvVoicePartial.setVisibility(hasText ? View.VISIBLE : View.GONE);
+        }
+        if (tvFocusPartial != null) {
+            tvFocusPartial.setText(hasText
+                    ? "“" + partialText.trim() + "”"
+                    : "Speak naturally — your chat saves automatically");
+            tvFocusPartial.setTextColor(getColor(hasText ? R.color.text_primary : R.color.text_secondary));
+        }
+        if (voiceDock != null && voiceDock.getVisibility() == View.VISIBLE) {
+            voiceDock.post(this::positionScrollBottomFab);
+        }
+    }
+
+    @Override
+    public void onNotice(String message, boolean isError) {
+        boolean show = message != null && !message.trim().isEmpty();
+        int bg = isError ? R.drawable.bg_error_card : R.drawable.bg_voice_info;
+        int color = isError ? getColor(R.color.status_error) : 0xFFE8B982;
+
+        if (tvVoiceNotice != null) {
+            if (show) {
+                tvVoiceNotice.setBackgroundResource(bg);
+                tvVoiceNotice.setTextColor(color);
+                tvVoiceNotice.setText(message.trim());
+                tvVoiceNotice.setVisibility(View.VISIBLE);
+            } else {
+                tvVoiceNotice.setVisibility(View.GONE);
+                tvVoiceNotice.setText("");
+            }
+        }
+        if (tvFocusNotice != null) {
+            if (show) {
+                tvFocusNotice.setBackgroundResource(bg);
+                tvFocusNotice.setTextColor(color);
+                tvFocusNotice.setText(message.trim());
+                tvFocusNotice.setVisibility(View.VISIBLE);
+            } else {
+                tvFocusNotice.setVisibility(View.GONE);
+                tvFocusNotice.setText("");
+            }
         }
         if (voiceDock != null) voiceDock.post(this::positionScrollBottomFab);
     }
@@ -2016,37 +2145,11 @@ public class ChatActivity extends Activity implements VoiceCallService.Listener 
 
     @Override
     public void onCallEnded() {
-        stopVoicePulseAnimation();
+        hideVoiceFocusOverlay();
         if (voiceDock != null && voiceDock.getVisibility() == View.VISIBLE) {
             hideVoiceDock();
         }
         refreshDrawerHistory(drawerSearch.getText().toString());
-    }
-
-    private void startVoicePulseAnimation(final float targetScale, final long periodMs) {
-        stopVoicePulseAnimation();
-        final boolean[] expand = {true};
-        voicePulseAnimator = new Runnable() {
-            @Override
-            public void run() {
-                if (voiceDock == null || voiceDock.getVisibility() != View.VISIBLE) return;
-                float s = expand[0] ? targetScale : 0.94f;
-                float rs = expand[0] ? targetScale + 0.14f : 0.92f;
-                float ra = expand[0] ? 0.72f : 0.25f;
-                voiceOrb.animate().scaleX(s).scaleY(s).alpha(1.0f).setDuration(periodMs).start();
-                voiceOrbRing.animate().scaleX(rs).scaleY(rs).alpha(ra).setDuration(periodMs).start();
-                expand[0] = !expand[0];
-                mainHandler.postDelayed(this, periodMs);
-            }
-        };
-        mainHandler.post(voicePulseAnimator);
-    }
-
-    private void stopVoicePulseAnimation() {
-        if (voicePulseAnimator != null) {
-            mainHandler.removeCallbacks(voicePulseAnimator);
-            voicePulseAnimator = null;
-        }
     }
 
     private void openSettings() {

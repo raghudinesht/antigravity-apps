@@ -138,6 +138,8 @@ public class SettingsActivity extends Activity {
         wireReasoningChip(R.id.chip_reason_med, SecureKeyStore.REASONING_MEDIUM);
         wireReasoningChip(R.id.chip_reason_high, SecureKeyStore.REASONING_HIGH);
 
+        wireSttEngineChip(R.id.chip_stt_device, SecureKeyStore.VOICE_ENGINE_DEVICE);
+        wireSttEngineChip(R.id.chip_stt_openrouter, SecureKeyStore.VOICE_ENGINE_OPENROUTER);
         wireVoiceEngineChip(R.id.chip_voice_openrouter, SecureKeyStore.VOICE_ENGINE_OPENROUTER);
         wireVoiceEngineChip(R.id.chip_voice_device, SecureKeyStore.VOICE_ENGINE_DEVICE);
 
@@ -185,12 +187,30 @@ public class SettingsActivity extends Activity {
         }
     }
 
+    private void wireSttEngineChip(int id, final String engine) {
+        View chip = findViewById(id);
+        if (chip != null) {
+            chip.setOnClickListener(v -> {
+                keyStore.setVoiceSttEngine(engine);
+                updateVoiceChips();
+                if (VoiceCallService.isRunning()) {
+                    startService(new android.content.Intent(this, VoiceCallService.class)
+                            .setAction(VoiceCallService.ACTION_RELOAD_ENGINES));
+                }
+            });
+        }
+    }
+
     private void wireVoiceEngineChip(int id, final String engine) {
         View chip = findViewById(id);
         if (chip != null) {
             chip.setOnClickListener(v -> {
                 keyStore.setVoiceEngine(engine);
                 updateVoiceChips();
+                if (VoiceCallService.isRunning()) {
+                    startService(new android.content.Intent(this, VoiceCallService.class)
+                            .setAction(VoiceCallService.ACTION_RELOAD_ENGINES));
+                }
             });
         }
     }
@@ -204,6 +224,10 @@ public class SettingsActivity extends Activity {
     }
 
     private void updateVoiceChips() {
+        String sttEngine = keyStore.getVoiceSttEngine();
+        styleChip(R.id.chip_stt_device, SecureKeyStore.VOICE_ENGINE_DEVICE.equals(sttEngine));
+        styleChip(R.id.chip_stt_openrouter, SecureKeyStore.VOICE_ENGINE_OPENROUTER.equals(sttEngine));
+
         String engine = keyStore.getVoiceEngine();
         styleChip(R.id.chip_voice_openrouter, SecureKeyStore.VOICE_ENGINE_OPENROUTER.equals(engine));
         styleChip(R.id.chip_voice_device, SecureKeyStore.VOICE_ENGINE_DEVICE.equals(engine));

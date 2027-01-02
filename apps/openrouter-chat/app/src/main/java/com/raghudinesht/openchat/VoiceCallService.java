@@ -16,31 +16,38 @@ import android.media.AudioRecord;
 import android.media.MediaPlayer;
 import android.media.MediaRecorder;
 import android.media.ToneGenerator;
+import android.os.Bundle;
 import android.os.Handler;
 import android.os.IBinder;
 import android.os.Looper;
+import android.speech.RecognitionListener;
+import android.speech.RecognizerIntent;
+import android.speech.SpeechRecognizer;
 import android.speech.tts.TextToSpeech;
 import android.speech.tts.UtteranceProgressListener;
 
 import java.io.File;
 import java.io.FileOutputStream;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 
 /**
- * Background Foreground Service powering hands-free Voice Chat Mode.
+ * Background Foreground Service powering OpenChat's world-class Voice Chat Mode.
  *
- * Designed as an integral part of the active chat thread (new chat or continuation):
- *   1. 16 kHz PCM capture (MIC source fallback if VOICE_RECOGNITION unavailable/silent)
- *      with responsive adaptive VAD + manual "Send now" trigger.
- *   2. OpenRouter Free STT (fish-audio/transcribe-2-pro:free) purely in memory.
- *   3. OpenRouter LLM streaming SSE persisted live to ChatDatabase.
- *   4. Sentence-by-sentence TTS via OpenRouter Free (fish-audio/s3-pro:free -> s2.1-pro-free:free)
- *      with automatic fallback to Android on-device TextToSpeech (USAGE_MEDIA for reliable volume).
+ * Dual-engine architecture so voice works reliably out-of-the-box with zero 402 stalls:
+ *   - STT default: Android SpeechRecognizer (instant live word-by-word captions, $0, zero 402!)
+ *     Optional: OpenRouter Free STT (fish-audio/transcribe-2-pro:free) with automatic session
+ *     fallback to Android SpeechRecognizer on HTTP 402 / API errors.
+ *   - LLM: Active chat model (default openrouter/free) streaming SSE directly into ChatDatabase.
+ *   - TTS default: OpenRouter Free (fish-audio/s3-pro:free -> s2.1-pro-free:free) with automatic
+ *     latched session fallback to Android TextToSpeech on HTTP 402 / error (zero repeated spam),
+ *     OR pure on-device Android TextToSpeech.
  */
 public class VoiceCallService extends Service {
 
@@ -58,7 +65,8 @@ public class VoiceCallService extends Service {
     public interface Listener {
         void onStateChanged(State state, String statusText);
         void onAmplitude(float level01, boolean speechDetected);
-        void onErrorNotice(String errorMessage);
+        void onPartialTranscript(String partialText);
+        void onNotice(String message, boolean isError);
         void onConversationUpdated(String conversationId, boolean isNewMessage);
         void onCallEnded();
     }
@@ -69,6 +77,7 @@ public class VoiceCallService extends Service {
     public static final String ACTION_INTERRUPT = "com.raghudinesht.openchat.voice.INTERRUPT";
     public static final String ACTION_COMMIT_UTTERANCE = "com.raghudinesht.openchat.voice.COMMIT";
     public static final String ACTION_SET_CONV = "com.raghudinesht.openchat.voice.SET_CONV";
+    public static final String ACTION_RELOAD_ENGINES = "com.raghudinesht.openchat.voice.RELOAD_ENGINES";
     public static final String EXTRA_CONV_ID = "extra_conv_id";
     public static final String EXTRA_MODEL_ID = "extra_model_id";
 
@@ -77,10 +86,10 @@ public class VoiceCallService extends Service {
 
     private static final int SAMPLE_RATE = 16_000;
     private static final int CHUNK_SAMPLES = 1_600;   // 100 ms per frame
-    private static final int PRE_ROLL_FRAMES = 5;     // 500 ms pre-roll so first syllable isn't clipped
+    private static final int PRE_ROLL_FRAMES = 5;     // 500 ms pre-roll
     private static final int SILENCE_END_FRAMES = 11; // ~1.1 s silence ends utterance
-    private static final int MIN_SPEECH_FRAMES = 2;   // allow short queries ("Hi", "Yes")
-    private static final int MAX_SPEECH_FRAMES = 450; // max 45 s single question
+    private static final int MIN_SPEECH_FRAMES = 2;
+    private static final int MAX_SPEECH_FRAMES = 450;
 
     private static final String VOICE_SYSTEM_ADDENDUM =
             "You are in a live voice conversation with the user while they work on other tasks (such as reading papers). "
@@ -89,19 +98,23 @@ public class VoiceCallService extends Service {
 
     private static final String POISON_SENTENCE = "\u0000__END__\u0000";
 
-    // Shared state for UI dock sync
+    // Shared live state for UI sync
     private static volatile Listener activeListener;
     private static volatile boolean running = false;
     private static volatile State currentState = State.IDLE;
     private static volatile String currentStatusText = "Idle";
-    private static volatile String lastErrorNotice = "";
+    private static volatile String lastPartialTranscript = "";
+    private static volatile String lastNoticeMessage = "";
+    private static volatile boolean lastNoticeIsError = false;
     private static volatile String activeConvId = null;
     private static volatile boolean muted = false;
 
     public static boolean isRunning() { return running; }
     public static State getCurrentState() { return currentState; }
     public static String getCurrentStatusText() { return currentStatusText; }
-    public static String getLastErrorNotice() { return lastErrorNotice; }
+    public static String getLastPartialTranscript() { return lastPartialTranscript; }
+    public static String getLastNoticeMessage() { return lastNoticeMessage; }
+    public static boolean isLastNoticeError() { return lastNoticeIsError; }
     public static String getActiveConversationId() { return activeConvId; }
     public static boolean isMuted() { return muted; }
 
@@ -109,7 +122,8 @@ public class VoiceCallService extends Service {
         activeListener = listener;
         if (listener != null && running) {
             listener.onStateChanged(currentState, currentStatusText);
-            listener.onErrorNotice(lastErrorNotice);
+            listener.onPartialTranscript(lastPartialTranscript);
+            listener.onNotice(lastNoticeMessage, lastNoticeIsError);
         }
     }
 
@@ -117,13 +131,27 @@ public class VoiceCallService extends Service {
     private final AtomicBoolean callActive = new AtomicBoolean(false);
     private final AtomicBoolean interruptFlag = new AtomicBoolean(false);
     private final AtomicBoolean forceCommitFlag = new AtomicBoolean(false);
+    private final AtomicInteger turnToken = new AtomicInteger(0);
+
+    // Session latches so HTTP 402 never spams repeated errors every turn/sentence
+    private volatile boolean cloudSttDisabledForSession = false;
+    private volatile boolean cloudTtsDisabledForSession = false;
 
     private SecureKeyStore keyStore;
     private ChatDatabase db;
     private String activeModelId = SecureKeyStore.FALLBACK_DEFAULT_MODEL;
 
+    // Cloud STT capture thread
     private Thread captureThread;
     private volatile AudioRecord audioRecord;
+
+    // Device SpeechRecognizer (always touched on mainHandler thread)
+    private SpeechRecognizer speechRecognizer;
+    private boolean recognizerListening = false;
+    private String latestPartialText = "";
+    private Runnable restartRecognizerRunnable = null;
+
+    // LLM & TTS
     private volatile OpenRouterClient.StreamHandle activeStream;
     private volatile MediaPlayer mediaPlayer;
     private volatile TextToSpeech localTts;
@@ -148,9 +176,7 @@ public class VoiceCallService extends Service {
 
     @Override
     public int onStartCommand(Intent intent, int flags, int startId) {
-        if (intent == null) {
-            return START_NOT_STICKY;
-        }
+        if (intent == null) return START_NOT_STICKY;
         String action = intent.getAction();
         if (ACTION_STOP.equals(action)) {
             stopCall();
@@ -166,7 +192,21 @@ public class VoiceCallService extends Service {
             return START_STICKY;
         }
         if (ACTION_COMMIT_UTTERANCE.equals(action)) {
-            forceCommitFlag.set(true);
+            if (isUsingDeviceStt()) {
+                mainHandler.post(this::commitDeviceSpeechNow);
+            } else {
+                forceCommitFlag.set(true);
+            }
+            return START_STICKY;
+        }
+        if (ACTION_RELOAD_ENGINES.equals(action)) {
+            cloudSttDisabledForSession = false;
+            cloudTtsDisabledForSession = false;
+            setNotice("", false);
+            if (running && !muted && currentState != State.THINKING && currentState != State.SPEAKING) {
+                stopAllCapture();
+                startActiveSttEngine();
+            }
             return START_STICKY;
         }
         if (ACTION_SET_CONV.equals(action)) {
@@ -177,8 +217,8 @@ public class VoiceCallService extends Service {
             if (modelId != null && !modelId.trim().isEmpty()) {
                 activeModelId = modelId.trim();
             }
-            lastErrorNotice = "";
-            emitErrorNotice("");
+            setPartial("");
+            setNotice("", false);
             if (running) resumeListening();
             return START_STICKY;
         }
@@ -189,7 +229,10 @@ public class VoiceCallService extends Service {
                     ? modelId.trim() : keyStore.getDefaultModel();
             activeConvId = (convId != null && !convId.trim().isEmpty())
                     ? convId.trim() : null;
-            lastErrorNotice = "";
+            cloudSttDisabledForSession = false;
+            cloudTtsDisabledForSession = false;
+            setPartial("");
+            setNotice("", false);
             if (!running) {
                 startCall();
             } else {
@@ -202,6 +245,7 @@ public class VoiceCallService extends Service {
     @Override
     public void onDestroy() {
         stopCallInternal();
+        mainHandler.post(this::destroySpeechRecognizer);
         if (localTts != null) {
             try { localTts.stop(); localTts.shutdown(); } catch (Throwable ignored) {}
             localTts = null;
@@ -209,9 +253,14 @@ public class VoiceCallService extends Service {
         super.onDestroy();
     }
 
+    private boolean isUsingDeviceStt() {
+        return cloudSttDisabledForSession
+                || SecureKeyStore.VOICE_ENGINE_DEVICE.equals(keyStore.getVoiceSttEngine());
+    }
+
     private void startCall() {
         if (!keyStore.hasApiKey()) {
-            setErrorNotice("Add your OpenRouter API key in Settings first.");
+            setNotice("Add your OpenRouter API key in Settings first.", true);
             setState(State.ERROR, "Missing API key");
             stopSelf();
             return;
@@ -221,7 +270,7 @@ public class VoiceCallService extends Service {
         muted = false;
         callActive.set(true);
         forceCommitFlag.set(false);
-        setErrorNotice("");
+        setNotice("", false);
 
         String initialStatus = defaultListeningLabel();
         Notification notif = buildNotification(initialStatus);
@@ -230,7 +279,7 @@ public class VoiceCallService extends Service {
         } catch (Throwable t) {
             running = false;
             callActive.set(false);
-            setErrorNotice("Microphone service blocked: " + t.getMessage());
+            setNotice("Microphone service blocked: " + t.getMessage(), true);
             setState(State.ERROR, "Service blocked");
             stopSelf();
             return;
@@ -238,7 +287,23 @@ public class VoiceCallService extends Service {
 
         requestAudioFocus();
         setState(State.LISTENING, initialStatus);
-        startCaptureLoop();
+        startActiveSttEngine();
+    }
+
+    private void startActiveSttEngine() {
+        if (!callActive.get() || muted) return;
+        if (isUsingDeviceStt()) {
+            releaseAudioRecord();
+            mainHandler.post(this::startDeviceSpeechListening);
+        } else {
+            mainHandler.post(this::destroySpeechRecognizer);
+            startCloudCaptureLoop();
+        }
+    }
+
+    private void stopAllCapture() {
+        mainHandler.post(this::cancelDeviceSpeechListening);
+        releaseAudioRecord();
     }
 
     private void stopCall() {
@@ -249,12 +314,15 @@ public class VoiceCallService extends Service {
 
     private void stopCallInternal() {
         callActive.set(false);
+        turnToken.incrementAndGet();
         forceCommitFlag.set(false);
         interruptSpeakingOrThinking();
         running = false;
         muted = false;
         releaseAudioRecord();
+        mainHandler.post(this::destroySpeechRecognizer);
         abandonAudioFocus();
+        setPartial("");
         currentState = State.IDLE;
         currentStatusText = "Idle";
         mainHandler.post(() -> {
@@ -267,8 +335,10 @@ public class VoiceCallService extends Service {
         muted = !muted;
         if (muted) {
             forceCommitFlag.set(false);
+            setPartial("");
             interruptSpeakingOrThinking();
-            setState(State.MUTED, "Muted · Tap to resume");
+            mainHandler.post(this::cancelDeviceSpeechListening);
+            setState(State.MUTED, "Muted");
         } else {
             resumeListening();
         }
@@ -276,6 +346,7 @@ public class VoiceCallService extends Service {
 
     private void interruptSpeakingOrThinking() {
         interruptFlag.set(true);
+        turnToken.incrementAndGet();
         OpenRouterClient.StreamHandle stream = activeStream;
         if (stream != null) {
             stream.cancel();
@@ -293,14 +364,217 @@ public class VoiceCallService extends Service {
         emitAmplitude(0f, false);
     }
 
+    // --- Engine 1: Android On-Device / System SpeechRecognizer (instant live captions, $0, zero 402!) ---
+
+    private void ensureSpeechRecognizer() {
+        if (speechRecognizer != null) return;
+        if (!SpeechRecognizer.isRecognitionAvailable(this)) {
+            setNotice("No speech recognition service found on this device. Switching to OpenRouter STT.", false);
+            return;
+        }
+        try {
+            speechRecognizer = SpeechRecognizer.createSpeechRecognizer(this);
+            speechRecognizer.setRecognitionListener(new RecognitionListener() {
+                @Override
+                public void onReadyForSpeech(Bundle params) {
+                    if (!callActive.get() || muted || currentState == State.THINKING || currentState == State.SPEAKING) return;
+                    recognizerListening = true;
+                    setState(State.LISTENING, defaultListeningLabel());
+                }
+
+                @Override
+                public void onBeginningOfSpeech() {
+                    if (!callActive.get() || muted) return;
+                    setState(State.CAPTURING, "Hearing you…");
+                }
+
+                @Override
+                public void onRmsChanged(float rmsdB) {
+                    if (!callActive.get() || muted) return;
+                    if (currentState != State.LISTENING && currentState != State.CAPTURING) return;
+                    // Android rmsdB typically spans -2 dB (silence) to +10 dB (loud speech).
+                    float normalized = Math.max(0f, Math.min(1f, (rmsdB + 2f) / 11f));
+                    emitAmplitude(normalized, normalized > 0.30f || currentState == State.CAPTURING);
+                }
+
+                @Override public void onBufferReceived(byte[] buffer) {}
+
+                @Override
+                public void onEndOfSpeech() {
+                    if (!callActive.get() || muted) return;
+                    emitAmplitude(0f, false);
+                }
+
+                @Override
+                public void onError(int error) {
+                    recognizerListening = false;
+                    emitAmplitude(0f, false);
+                    if (!callActive.get() || muted || currentState == State.THINKING || currentState == State.SPEAKING) {
+                        return;
+                    }
+                    // If user spoke partial words before timeout, submit them rather than dropping!
+                    if (!latestPartialText.trim().isEmpty()
+                            && (error == SpeechRecognizer.ERROR_SPEECH_TIMEOUT || error == SpeechRecognizer.ERROR_NO_MATCH)) {
+                        String text = latestPartialText.trim();
+                        latestPartialText = "";
+                        setPartial("");
+                        dispatchTranscribedTextAsync(text);
+                        return;
+                    }
+                    latestPartialText = "";
+                    setPartial("");
+
+                    if (error == SpeechRecognizer.ERROR_NO_MATCH
+                            || error == SpeechRecognizer.ERROR_SPEECH_TIMEOUT
+                            || error == SpeechRecognizer.ERROR_RECOGNIZER_BUSY) {
+                        scheduleRecognizerRestart(error == SpeechRecognizer.ERROR_RECOGNIZER_BUSY ? 700L : 260L);
+                    } else if (error == SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS) {
+                        setNotice("Microphone permission required for voice input.", true);
+                        setState(State.ERROR, "Mic permission needed");
+                    } else if (error == SpeechRecognizer.ERROR_AUDIO) {
+                        setNotice("Audio capture error — restarting mic…", false);
+                        scheduleRecognizerRestart(900L);
+                    } else {
+                        scheduleRecognizerRestart(600L);
+                    }
+                }
+
+                @Override
+                public void onResults(Bundle results) {
+                    recognizerListening = false;
+                    emitAmplitude(0f, false);
+                    if (!callActive.get() || muted) return;
+                    ArrayList<String> matches = results != null
+                            ? results.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION) : null;
+                    String text = (matches != null && !matches.isEmpty()) ? matches.get(0) : latestPartialText;
+                    latestPartialText = "";
+                    setPartial("");
+                    if (text != null && !text.trim().isEmpty()) {
+                        dispatchTranscribedTextAsync(text.trim());
+                    } else {
+                        scheduleRecognizerRestart(220L);
+                    }
+                }
+
+                @Override
+                public void onPartialResults(Bundle partialResults) {
+                    if (!callActive.get() || muted) return;
+                    ArrayList<String> partial = partialResults != null
+                            ? partialResults.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION) : null;
+                    if (partial != null && !partial.isEmpty() && partial.get(0) != null) {
+                        String p = partial.get(0).trim();
+                        if (!p.isEmpty()) {
+                            latestPartialText = p;
+                            setPartial(p);
+                            if (currentState == State.LISTENING) {
+                                setState(State.CAPTURING, "Hearing you…");
+                            }
+                        }
+                    }
+                }
+
+                @Override public void onEvent(int eventType, Bundle params) {}
+            });
+        } catch (Throwable t) {
+            speechRecognizer = null;
+            setNotice("Device speech recognizer unavailable: " + t.getMessage(), true);
+        }
+    }
+
+    private void startDeviceSpeechListening() {
+        cancelRestartRunnable();
+        if (!callActive.get() || muted || !isUsingDeviceStt()) return;
+        if (currentState == State.THINKING || currentState == State.SPEAKING || currentState == State.TRANSCRIBING) return;
+
+        ensureSpeechRecognizer();
+        if (speechRecognizer == null) {
+            // Fall back to AudioRecord + OpenRouter STT if phone lacks SpeechRecognizer
+            if (!cloudSttDisabledForSession) {
+                startCloudCaptureLoop();
+            }
+            return;
+        }
+
+        try {
+            if (recognizerListening) {
+                speechRecognizer.cancel();
+                recognizerListening = false;
+            }
+            Intent intent = new Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH);
+            intent.putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM);
+            intent.putExtra(RecognizerIntent.EXTRA_LANGUAGE, Locale.getDefault().toLanguageTag());
+            intent.putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true);
+            intent.putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 1);
+            intent.putExtra(RecognizerIntent.EXTRA_CALLING_PACKAGE, getPackageName());
+            intent.putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 1200L);
+            intent.putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, 950L);
+            latestPartialText = "";
+            speechRecognizer.startListening(intent);
+            recognizerListening = true;
+        } catch (Throwable t) {
+            recognizerListening = false;
+            scheduleRecognizerRestart(800L);
+        }
+    }
+
+    private void commitDeviceSpeechNow() {
+        if (speechRecognizer == null) return;
+        if (!latestPartialText.trim().isEmpty()) {
+            String text = latestPartialText.trim();
+            latestPartialText = "";
+            setPartial("");
+            cancelDeviceSpeechListening();
+            dispatchTranscribedTextAsync(text);
+        } else {
+            try { speechRecognizer.stopListening(); } catch (Throwable ignored) {}
+        }
+    }
+
+    private void cancelDeviceSpeechListening() {
+        cancelRestartRunnable();
+        recognizerListening = false;
+        if (speechRecognizer != null) {
+            try { speechRecognizer.cancel(); } catch (Throwable ignored) {}
+        }
+    }
+
+    private void destroySpeechRecognizer() {
+        cancelRestartRunnable();
+        recognizerListening = false;
+        if (speechRecognizer != null) {
+            try { speechRecognizer.cancel(); } catch (Throwable ignored) {}
+            try { speechRecognizer.destroy(); } catch (Throwable ignored) {}
+            speechRecognizer = null;
+        }
+    }
+
+    private void scheduleRecognizerRestart(long delayMs) {
+        cancelRestartRunnable();
+        if (!callActive.get() || muted || !isUsingDeviceStt()) return;
+        restartRecognizerRunnable = () -> {
+            if (callActive.get() && !muted && isUsingDeviceStt()
+                    && currentState != State.THINKING && currentState != State.SPEAKING
+                    && currentState != State.TRANSCRIBING) {
+                startDeviceSpeechListening();
+            }
+        };
+        mainHandler.postDelayed(restartRecognizerRunnable, delayMs);
+    }
+
+    private void cancelRestartRunnable() {
+        if (restartRecognizerRunnable != null) {
+            mainHandler.removeCallbacks(restartRecognizerRunnable);
+            restartRecognizerRunnable = null;
+        }
+    }
+
+    // --- Engine 2: AudioRecord + OpenRouter Free STT (auto-falls back to device on 402/error!) ---
+
     private AudioRecord openAudioRecordWithFallback(int audioSource, int bufBytes) {
         try {
             AudioRecord rec = new AudioRecord(
-                    audioSource,
-                    SAMPLE_RATE,
-                    AudioFormat.CHANNEL_IN_MONO,
-                    AudioFormat.ENCODING_PCM_16BIT,
-                    bufBytes);
+                    audioSource, SAMPLE_RATE, AudioFormat.CHANNEL_IN_MONO,
+                    AudioFormat.ENCODING_PCM_16BIT, bufBytes);
             if (rec.getState() == AudioRecord.STATE_INITIALIZED) {
                 rec.startRecording();
                 if (rec.getRecordingState() == AudioRecord.RECORDSTATE_RECORDING) {
@@ -308,28 +582,24 @@ public class VoiceCallService extends Service {
                 }
             }
             rec.release();
-        } catch (Throwable ignored) {
-        }
+        } catch (Throwable ignored) {}
         return null;
     }
 
-    private void startCaptureLoop() {
+    private void startCloudCaptureLoop() {
+        if (captureThread != null && captureThread.isAlive()) return;
         captureThread = new Thread(() -> {
             int minBuf = AudioRecord.getMinBufferSize(
                     SAMPLE_RATE, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT);
             int bufBytes = Math.max(minBuf, CHUNK_SAMPLES * 6);
 
-            // Try VOICE_RECOGNITION first, then fall back to raw MIC for devices where AGC mutes input.
             AudioRecord rec = openAudioRecordWithFallback(MediaRecorder.AudioSource.MIC, bufBytes);
-            boolean usingFallbackMic = (rec != null);
+            boolean usingMic = (rec != null);
             if (rec == null) {
                 rec = openAudioRecordWithFallback(MediaRecorder.AudioSource.VOICE_RECOGNITION, bufBytes);
-                usingFallbackMic = false;
             }
             if (rec == null) {
-                setErrorNotice("Could not open microphone. Check mic permission or close other recording apps.");
-                setState(State.ERROR, "Microphone unavailable");
-                mainHandler.post(this::stopCall);
+                switchToDeviceSttWithNotice("Could not open mic — switched to device speech.");
                 return;
             }
             audioRecord = rec;
@@ -337,7 +607,6 @@ public class VoiceCallService extends Service {
             short[] frame = new short[CHUNK_SAMPLES];
             short[][] preRoll = new short[PRE_ROLL_FRAMES][];
             int preRollIdx = 0;
-
             short[] utterance = new short[SAMPLE_RATE * 46];
             int utteranceLen = 0;
 
@@ -345,9 +614,9 @@ public class VoiceCallService extends Service {
             boolean inSpeech = false;
             int speechFrames = 0;
             int silenceFrames = 0;
-            int zeroFrameStreak = 0;
+            int zeroStreak = 0;
 
-            while (callActive.get()) {
+            while (callActive.get() && !isUsingDeviceStt()) {
                 if (muted || currentState == State.TRANSCRIBING
                         || currentState == State.THINKING
                         || currentState == State.SPEAKING) {
@@ -369,35 +638,28 @@ public class VoiceCallService extends Service {
 
                 double rms = WavEncoder.computeRms(frame, read);
                 if (rms < 0.5) {
-                    zeroFrameStreak++;
-                    if (zeroFrameStreak == 30 && usingFallbackMic) {
-                        // Some devices silence MIC during certain audio states; retry VOICE_RECOGNITION once.
+                    zeroStreak++;
+                    if (zeroStreak == 30 && usingMic) {
                         releaseAudioRecord();
                         AudioRecord alt = openAudioRecordWithFallback(MediaRecorder.AudioSource.VOICE_RECOGNITION, bufBytes);
                         if (alt != null) {
                             rec = alt;
                             audioRecord = alt;
-                            usingFallbackMic = false;
-                            zeroFrameStreak = 0;
+                            usingMic = false;
+                            zeroStreak = 0;
                             continue;
                         }
-                    } else if (zeroFrameStreak == 40) {
-                        setErrorNotice("Microphone is sending silence (check mute switch or Android mic toggle).");
                     }
                 } else {
-                    zeroFrameStreak = 0;
+                    zeroStreak = 0;
                 }
 
-                // Scale RMS generously so normal speaking voice visibly moves the meter (100–3500 RMS).
                 float level = (float) Math.min(1.0, rms / 2200.0);
-
-                // Responsive adaptive threshold: quiet rooms trigger around ~210 RMS; noisy rooms cap at ~800.
                 double threshold = Math.max(210.0, Math.min(820.0, noiseFloor * 2.15));
                 boolean isLoud = rms >= threshold;
                 emitAmplitude(level, inSpeech || isLoud);
 
                 boolean manualCommit = forceCommitFlag.getAndSet(false);
-
                 if (!inSpeech) {
                     if (!isLoud) {
                         noiseFloor = noiseFloor * 0.92 + Math.max(50.0, Math.min(360.0, rms)) * 0.08;
@@ -422,8 +684,6 @@ public class VoiceCallService extends Service {
                             preRoll[idx] = null;
                         }
                         setState(State.CAPTURING, "Hearing you…");
-                    } else if (manualCommit) {
-                        setErrorNotice("No speech detected yet — try speaking closer to the mic.");
                     }
                 } else {
                     if (utteranceLen + read < utterance.length) {
@@ -436,11 +696,8 @@ public class VoiceCallService extends Service {
                     } else {
                         silenceFrames++;
                     }
-
-                    boolean reachedSilence = silenceFrames >= SILENCE_END_FRAMES;
-                    boolean reachedMax = speechFrames + silenceFrames >= MAX_SPEECH_FRAMES;
-
-                    if (manualCommit || reachedSilence || reachedMax) {
+                    if (manualCommit || silenceFrames >= SILENCE_END_FRAMES
+                            || speechFrames + silenceFrames >= MAX_SPEECH_FRAMES) {
                         inSpeech = false;
                         int captured = utteranceLen;
                         int activeFrames = speechFrames;
@@ -450,7 +707,7 @@ public class VoiceCallService extends Service {
 
                         if ((manualCommit || activeFrames >= MIN_SPEECH_FRAMES) && captured > SAMPLE_RATE / 4) {
                             byte[] wav = WavEncoder.encodePcm16Mono(utterance, captured, SAMPLE_RATE);
-                            handleUtterance(wav);
+                            handleCloudWavUtterance(wav);
                         } else {
                             resumeListening();
                         }
@@ -458,55 +715,82 @@ public class VoiceCallService extends Service {
                 }
             }
             releaseAudioRecord();
-        }, "OpenChat-VoiceCapture");
+        }, "OpenChat-CloudVoiceCapture");
         captureThread.start();
     }
 
-    private void handleUtterance(byte[] wavBytes) {
+    private void handleCloudWavUtterance(byte[] wavBytes) {
         interruptFlag.set(false);
         emitAmplitude(0f, false);
-
-        String apiKey = keyStore.getApiKey();
-        if (apiKey.isEmpty()) {
-            setErrorNotice("Missing OpenRouter API key. Open Settings to add it.");
-            setState(State.ERROR, "Missing API key");
-            return;
-        }
-
-        // 1. Speech-to-Text via OpenRouter Free STT
         setState(State.TRANSCRIBING, "Transcribing…");
+
         OpenRouterClient.ApiResult<String> stt = OpenRouterAudioClient.transcribeWav(
-                apiKey, keyStore.getVoiceSttModel(), wavBytes);
+                keyStore.getApiKey(), keyStore.getVoiceSttModel(), wavBytes);
 
         if (!callActive.get() || muted || interruptFlag.get()) {
             resumeListening();
             return;
         }
         if (!stt.ok) {
-            setErrorNotice(shortError(stt.error));
+            String err = stt.error == null ? "" : stt.error;
+            if (err.contains("402") || err.toLowerCase(Locale.US).contains("balance")
+                    || err.toLowerCase(Locale.US).contains("credit")) {
+                switchToDeviceSttWithNotice(
+                        "OpenRouter audio needs a $0.50 key limit — switched to free instant device mic.");
+                return;
+            }
+            setNotice(shortError(err), true);
             resumeListening();
             return;
         }
 
-        String rawTranscript = stt.data == null ? "" : stt.data.trim();
-        if (rawTranscript.isEmpty()) {
-            setErrorNotice("Didn't catch any words — try again.");
+        String text = stt.data == null ? "" : stt.data.trim();
+        if (text.isEmpty()) {
+            setNotice("Didn't catch any words — try again.", false);
             resumeListening();
+            return;
+        }
+        processQuestionBlocking(text, turnToken.incrementAndGet());
+    }
+
+    private void switchToDeviceSttWithNotice(String msg) {
+        cloudSttDisabledForSession = true;
+        releaseAudioRecord();
+        setNotice(msg, false);
+        resumeListening();
+    }
+
+    // --- Shared Question -> Streaming LLM -> Sentence TTS Pipeline ---
+
+    private void dispatchTranscribedTextAsync(final String rawTranscript) {
+        final int myToken = turnToken.incrementAndGet();
+        mainHandler.post(this::cancelDeviceSpeechListening);
+        new Thread(() -> processQuestionBlocking(rawTranscript, myToken), "OpenChat-VoiceTurn").start();
+    }
+
+    private void processQuestionBlocking(String rawTranscript, int myToken) {
+        interruptFlag.set(false);
+        emitAmplitude(0f, false);
+
+        String apiKey = keyStore.getApiKey();
+        if (apiKey.isEmpty()) {
+            setNotice("Missing OpenRouter API key. Open Settings to add it.", true);
+            setState(State.ERROR, "Missing API key");
             return;
         }
 
         String question = SpeechUtils.applyWakePhrase(rawTranscript, keyStore.isVoiceWakePhraseEnabled());
         if (question == null || question.isEmpty()) {
-            setErrorNotice("Wake phrase enabled — say \"OpenChat…\" or \"Question…\" first.");
+            setNotice("Wake phrase is on — start with \"OpenChat…\" or \"Question…\".", false);
             resumeListening();
             return;
         }
 
-        // Clear any old error once speech succeeds!
-        setErrorNotice("");
+        // Clear transient errors once a valid turn starts (keep calm fallback info notices visible!)
+        if (lastNoticeIsError) setNotice("", false);
         playSoftCue(ToneGenerator.TONE_PROP_BEEP);
 
-        // 2. Persist user question in the active chat thread (continuation or new chat!)
+        // Persist user message inside the active chat thread (new chat or continuation!)
         if (activeConvId == null || db.getConversation(activeConvId) == null) {
             Models.Conversation conv = db.createConversation(ChatHelpers.deriveTitle(question), activeModelId);
             activeConvId = conv.id;
@@ -519,7 +803,6 @@ public class VoiceCallService extends Service {
         final Models.Message assistantMsg = db.addMessage(
                 convId, Models.Message.ROLE_ASSISTANT, "", "", 0L, activeModelId, Models.Message.STATUS_STREAMING);
 
-        // 3. Stream LLM reply & speak sentence-by-sentence concurrently
         setState(State.THINKING, "Thinking…");
 
         String userSys = keyStore.getSystemPrompt();
@@ -534,7 +817,7 @@ public class VoiceCallService extends Service {
 
         Thread ttsWorker = new Thread(() -> {
             try {
-                while (callActive.get() && !interruptFlag.get() && !muted) {
+                while (callActive.get() && !interruptFlag.get() && !muted && turnToken.get() == myToken) {
                     String sentence = speakQueue.poll(120, TimeUnit.SECONDS);
                     if (sentence == null || POISON_SENTENCE.equals(sentence)) break;
                     if (sentence.trim().isEmpty()) continue;
@@ -543,22 +826,20 @@ public class VoiceCallService extends Service {
                         firstAudioStarted[0] = true;
                         setState(State.SPEAKING, "Speaking…");
                     }
-                    speakSentenceBlocking(sentence);
+                    speakSentenceBlocking(sentence, myToken);
                 }
-            } catch (InterruptedException ignored) {
-            }
+            } catch (InterruptedException ignored) {}
         }, "OpenChat-VoiceTTS");
         ttsWorker.start();
 
         activeStream = OpenRouterClient.streamChat(
                 apiKey, activeModelId, combinedSys, SecureKeyStore.REASONING_LOW, history,
                 new OpenRouterClient.StreamListener() {
-                    @Override
-                    public void onReasoningDelta(String chunk) {}
+                    @Override public void onReasoningDelta(String chunk) {}
 
                     @Override
                     public void onDelta(String chunk) {
-                        if (interruptFlag.get()) return;
+                        if (interruptFlag.get() || turnToken.get() != myToken) return;
                         List<String> ready = chunker.append(chunk);
                         for (String s : ready) {
                             speakQueue.offer(s);
@@ -590,7 +871,7 @@ public class VoiceCallService extends Service {
                         speakQueue.clear();
                         String spokenErr = (partialText != null && !partialText.isEmpty())
                                 ? partialText : "Sorry, I hit an error: " + shortError(message);
-                        setErrorNotice(shortError(message));
+                        setNotice(shortError(message), true);
                         speakQueue.offer(SpeechUtils.markdownToSpeech(spokenErr));
                         speakQueue.offer(POISON_SENTENCE);
                         db.updateMessage(assistantMsg.id,
@@ -605,39 +886,40 @@ public class VoiceCallService extends Service {
         try {
             llmDone.await(150, TimeUnit.SECONDS);
             ttsWorker.join(90_000);
-        } catch (InterruptedException ignored) {
-        }
+        } catch (InterruptedException ignored) {}
 
         activeStream = null;
-        if (callActive.get()) {
+        if (callActive.get() && turnToken.get() == myToken) {
             resumeListening();
         }
     }
 
-    private void speakSentenceBlocking(String sentence) {
-        if (interruptFlag.get() || !callActive.get() || muted) return;
+    private void speakSentenceBlocking(String sentence, int myToken) {
+        if (interruptFlag.get() || !callActive.get() || muted || turnToken.get() != myToken) return;
 
-        boolean useOpenRouterTts = SecureKeyStore.VOICE_ENGINE_OPENROUTER.equals(keyStore.getVoiceEngine());
-        if (useOpenRouterTts) {
+        boolean tryCloudTts = !cloudTtsDisabledForSession
+                && SecureKeyStore.VOICE_ENGINE_OPENROUTER.equals(keyStore.getVoiceEngine());
+        if (tryCloudTts) {
             String primaryModel = keyStore.getVoiceTtsModel();
-            String voice = keyStore.getVoiceTtsVoice();
             OpenRouterClient.ApiResult<byte[]> tts = OpenRouterAudioClient.synthesizeSpeechMp3(
-                    keyStore.getApiKey(), primaryModel, voice, sentence);
+                    keyStore.getApiKey(), primaryModel, keyStore.getVoiceTtsVoice(), sentence);
 
-            if (!tts.ok && !OpenRouterAudioClient.FALLBACK_TTS_MODEL.equals(primaryModel)
+            if (!tts.ok && tts.error != null && tts.error.contains("402")) {
+                cloudTtsDisabledForSession = true;
+                setNotice("OpenRouter TTS needs a $0.50 key limit — using crisp device voice.", false);
+            } else if (!tts.ok && !OpenRouterAudioClient.FALLBACK_TTS_MODEL.equals(primaryModel)
                     && !interruptFlag.get() && callActive.get() && !muted) {
-                // Retry once on secondary free Fish Audio TTS model.
                 tts = OpenRouterAudioClient.synthesizeSpeechMp3(
                         keyStore.getApiKey(), OpenRouterAudioClient.FALLBACK_TTS_MODEL, "", sentence);
             }
 
-            if (interruptFlag.get() || !callActive.get() || muted) return;
-            if (tts.ok && tts.data != null && tts.data.length > 0) {
-                if (playMp3BytesBlocking(tts.data)) {
-                    return;
-                }
-            } else if (!tts.ok) {
-                setErrorNotice("Cloud TTS unavailable — using device voice.");
+            if (interruptFlag.get() || !callActive.get() || muted || turnToken.get() != myToken) return;
+            if (tts.ok && tts.data != null && tts.data.length > 0 && playMp3BytesBlocking(tts.data)) {
+                return;
+            }
+            if (!cloudTtsDisabledForSession && !tts.ok) {
+                cloudTtsDisabledForSession = true;
+                setNotice("Cloud voice busy — switched to device voice.", false);
             }
         }
         speakLocalTtsBlocking(sentence);
@@ -661,18 +943,10 @@ public class VoiceCallService extends Service {
                     .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
                     .build());
             mp.setDataSource(tempFile.getAbsolutePath());
-            mp.setOnCompletionListener(p -> {
-                ok[0] = true;
-                done.countDown();
-            });
-            mp.setOnErrorListener((p, what, extra) -> {
-                done.countDown();
-                return true;
-            });
+            mp.setOnCompletionListener(p -> { ok[0] = true; done.countDown(); });
+            mp.setOnErrorListener((p, what, extra) -> { done.countDown(); return true; });
             mp.prepare();
-            if (interruptFlag.get() || !callActive.get() || muted) {
-                return true;
-            }
+            if (interruptFlag.get() || !callActive.get() || muted) return true;
             mp.start();
             done.await(60, TimeUnit.SECONDS);
             return ok[0] || interruptFlag.get();
@@ -684,9 +958,7 @@ public class VoiceCallService extends Service {
                 try { mp.release(); } catch (Throwable ignored) {}
                 mediaPlayer = null;
             }
-            if (tempFile != null) {
-                tempFile.delete();
-            }
+            if (tempFile != null) tempFile.delete();
         }
     }
 
@@ -694,7 +966,7 @@ public class VoiceCallService extends Service {
         TextToSpeech tts = localTts;
         if (tts == null || !localTtsReady || interruptFlag.get() || !callActive.get() || muted) {
             if (!localTtsReady) {
-                setErrorNotice("Device Text-to-Speech engine unavailable. Check Settings > Accessibility/TTS.");
+                setNotice("Device Text-to-Speech unavailable. Check Android TTS settings.", true);
             }
             return;
         }
@@ -721,7 +993,7 @@ public class VoiceCallService extends Service {
             localTts = new TextToSpeech(this, status -> {
                 if (status == TextToSpeech.SUCCESS && localTts != null) {
                     localTts.setLanguage(Locale.getDefault());
-                    localTts.setSpeechRate(1.03f);
+                    localTts.setSpeechRate(1.04f);
                     localTts.setAudioAttributes(new AudioAttributes.Builder()
                             .setUsage(AudioAttributes.USAGE_MEDIA)
                             .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
@@ -729,22 +1001,23 @@ public class VoiceCallService extends Service {
                     localTtsReady = true;
                 }
             });
-        } catch (Throwable ignored) {
-        }
+        } catch (Throwable ignored) {}
     }
 
     private String defaultListeningLabel() {
         return keyStore.isVoiceWakePhraseEnabled()
-                ? "Listening · Say \"OpenChat…\""
-                : "Listening… speak anytime";
+                ? "Say \"OpenChat…\""
+                : "Listening…";
     }
 
     private void resumeListening() {
         if (!callActive.get()) return;
+        setPartial("");
         if (muted) {
-            setState(State.MUTED, "Muted · Tap to resume");
+            setState(State.MUTED, "Muted");
         } else {
             setState(State.LISTENING, defaultListeningLabel());
+            startActiveSttEngine();
         }
     }
 
@@ -753,7 +1026,7 @@ public class VoiceCallService extends Service {
         new Thread(() -> {
             ToneGenerator tg = null;
             try {
-                tg = new ToneGenerator(AudioManager.STREAM_MUSIC, 24);
+                tg = new ToneGenerator(AudioManager.STREAM_MUSIC, 22);
                 tg.startTone(toneType, 55);
                 Thread.sleep(90);
             } catch (Throwable ignored) {
@@ -776,16 +1049,12 @@ public class VoiceCallService extends Service {
                     .setAudioAttributes(attrs)
                     .build();
             audioManager.requestAudioFocus(focusRequest);
-        } catch (Throwable ignored) {
-        }
+        } catch (Throwable ignored) {}
     }
 
     private void abandonAudioFocus() {
         if (audioManager == null || focusRequest == null) return;
-        try {
-            audioManager.abandonAudioFocusRequest(focusRequest);
-        } catch (Throwable ignored) {
-        }
+        try { audioManager.abandonAudioFocusRequest(focusRequest); } catch (Throwable ignored) {}
         focusRequest = null;
     }
 
@@ -808,15 +1077,20 @@ public class VoiceCallService extends Service {
         });
     }
 
-    private void setErrorNotice(final String msg) {
-        lastErrorNotice = msg == null ? "" : msg;
-        emitErrorNotice(lastErrorNotice);
-    }
-
-    private void emitErrorNotice(final String msg) {
+    private void setPartial(final String text) {
+        lastPartialTranscript = text == null ? "" : text;
         mainHandler.post(() -> {
             Listener l = activeListener;
-            if (l != null) l.onErrorNotice(msg);
+            if (l != null) l.onPartialTranscript(lastPartialTranscript);
+        });
+    }
+
+    private void setNotice(final String msg, final boolean isError) {
+        lastNoticeMessage = msg == null ? "" : msg;
+        lastNoticeIsError = isError;
+        mainHandler.post(() -> {
+            Listener l = activeListener;
+            if (l != null) l.onNotice(lastNoticeMessage, isError);
         });
     }
 
@@ -848,9 +1122,7 @@ public class VoiceCallService extends Service {
     private void updateNotification(String statusText) {
         if (!running) return;
         NotificationManager nm = (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
-        if (nm != null) {
-            nm.notify(NOTIF_ID, buildNotification(statusText));
-        }
+        if (nm != null) nm.notify(NOTIF_ID, buildNotification(statusText));
     }
 
     private Notification buildNotification(String statusText) {
@@ -869,7 +1141,7 @@ public class VoiceCallService extends Service {
 
         return new Notification.Builder(this, CHANNEL_ID)
                 .setSmallIcon(R.drawable.ic_voice)
-                .setContentTitle("OpenChat Voice Chat")
+                .setContentTitle("OpenChat Voice")
                 .setContentText(statusText)
                 .setOngoing(true)
                 .setOnlyAlertOnce(true)
@@ -884,6 +1156,6 @@ public class VoiceCallService extends Service {
 
     private static String shortError(String err) {
         if (err == null || err.isEmpty()) return "Try again.";
-        return err.length() > 110 ? err.substring(0, 107) + "…" : err;
+        return err.length() > 120 ? err.substring(0, 117) + "…" : err;
     }
 }
