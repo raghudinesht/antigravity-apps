@@ -201,7 +201,10 @@ public final class SecureKeyStore {
 
     public String getVoiceTtsModel() {
         String s = prefs.getString(PREF_VOICE_TTS_MODEL, OpenRouterAudioClient.DEFAULT_TTS_MODEL);
-        return (s == null || s.trim().isEmpty()) ? OpenRouterAudioClient.DEFAULT_TTS_MODEL : s.trim();
+        if (s == null || s.trim().isEmpty() || "heygen/heygen-voice-1-turbo:free".equals(s.trim())) {
+            return OpenRouterAudioClient.DEFAULT_TTS_MODEL;
+        }
+        return s.trim();
     }
 
     public void setVoiceTtsModel(String model) {
@@ -211,12 +214,14 @@ public final class SecureKeyStore {
 
     public String getVoiceTtsVoice() {
         String s = prefs.getString(PREF_VOICE_TTS_VOICE, OpenRouterAudioClient.DEFAULT_TTS_VOICE);
-        return (s == null || s.trim().isEmpty()) ? OpenRouterAudioClient.DEFAULT_TTS_VOICE : s.trim();
+        if (s == null || "nadine".equalsIgnoreCase(s.trim())) {
+            return "";
+        }
+        return s.trim();
     }
 
     public void setVoiceTtsVoice(String voice) {
-        prefs.edit().putString(PREF_VOICE_TTS_VOICE,
-                (voice == null || voice.trim().isEmpty()) ? OpenRouterAudioClient.DEFAULT_TTS_VOICE : voice.trim()).apply();
+        prefs.edit().putString(PREF_VOICE_TTS_VOICE, voice == null ? "" : voice.trim()).apply();
     }
 
     public String getSystemPrompt() {

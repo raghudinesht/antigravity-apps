@@ -471,7 +471,7 @@
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
                     android:layout_marginTop="8dp"
-                    android:text="STT: fish-audio/transcribe-2-pro:free · TTS: heygen/heygen-voice-1-turbo:free (auto-falls back to Android TTS if busy). Wake phrase requires saying &quot;OpenChat…&quot; or &quot;Question…&quot; before speaking."
+                    android:text="STT: fish-audio/transcribe-2-pro:free · TTS: fish-audio/s3-pro:free (auto-falls back to s2.1-pro-free:free, then Android TTS). Voice mode runs directly inside the active chat or a new chat."
                     android:textColor="@color/text_muted"
                     android:textSize="11.5sp" />
             </LinearLayout>
@@ -522,7 +522,7 @@
                 android:layout_height="wrap_content"
                 android:layout_marginTop="18dp"
                 android:gravity="center"
-                android:text="OpenChat v1.3.0  •  Local-first OpenRouter client"
+                android:text="OpenChat v1.4.0  •  Local-first OpenRouter client"
                 android:textColor="@color/text_muted"
                 android:textSize="11.5sp" />
         </LinearLayout>

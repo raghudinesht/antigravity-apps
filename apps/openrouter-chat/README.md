@@ -13,14 +13,14 @@ A minimal, Claude-inspired, local-first Android chat app (`com.raghudinesht.open
 
 - **Android 13+ (API 33)** or newer (`minSdkVersion="33"`, `targetSdkVersion="35"`).
 
-## Features (v1.3.0)
+## Features (v1.4.0)
 
-- **Background Voice Call Mode:** Switch on hands-free voice mode like a phone call and keep reading papers, using other apps, or locking your screen while asking questions anytime. Powered by a `microphone` foreground service with ongoing **Mute / Unmute** and **End call** notification controls:
-  1. On-device 16 kHz adaptive noise-floor VAD (zero API calls during silence) + 400 ms pre-roll buffer so your first word isn't clipped.
-  2. OpenRouter Free STT (`fish-audio/transcribe-2-pro:free`) purely in memory, with optional wake-phrase gating (`"OpenChat…"` / `"Question…"`).
-  3. Live streaming LLM replies (`openrouter/free`, concise spoken system prompt, `Low` reasoning) persisted straight into your local SQLite chat thread.
-  4. Sentence-by-sentence TTS via OpenRouter Free (`heygen/heygen-voice-1-turbo:free`, temp MP3 deleted immediately after playback) with automatic seamless fallback to Android on-device `TextToSpeech`.
-  5. Full-screen animated voice orb overlay with **Minimize** (keeps call active as a compact banner), **Mute**, **Stop/Interrupt**, and **End call** controls.
+- **Integrated Background Voice Chat Mode:** Voice mode runs directly **inside the chat thread** — continuing the current conversation or starting a fresh one from **New chat**, while keeping full background call support (switch apps or lock your screen with ongoing **Mute / Unmute** and **End** notification controls):
+  1. Live bottom **Voice Dock** swaps cleanly with the text composer — showing your full scrollable chat history, live chat badge (`New voice chat` / `Continuing: <title>`), reactive terracotta orb, **live mic level bar**, and persistent error banner if anything fails.
+  2. Responsive 16 kHz capture (`MIC` with automatic `VOICE_RECOGNITION` fallback) + tuned adaptive VAD + manual **Send** button if you want to trigger immediately without waiting for silence.
+  3. OpenRouter Free STT (`fish-audio/transcribe-2-pro:free`) purely in memory, with optional wake-phrase gating (`"OpenChat…"` / `"Question…"`).
+  4. Live streaming LLM replies (`openrouter/free`, concise spoken prompt, `Low` reasoning) saved directly into the active SQLite chat thread.
+  5. Sentence-by-sentence TTS via OpenRouter Free (`fish-audio/s3-pro:free`, auto-falls back to `fish-audio/s2.1-pro-free:free`, then Android on-device `TextToSpeech` with `<queries>` visibility and `USAGE_MEDIA` volume).
 - **Zero-Setup Defaults:** Starts ready on **`openrouter/free`** with **Medium reasoning** enabled—just paste your OpenRouter API key and start chatting.
 - **Warm Editorial UI:** Claude-inspired dark charcoal & terracotta theme with serif headings, comfortable typography, 2-row floating pill composer, and smooth IME keyboard handling.
 - **Silky 60fps Streaming (SSE):** Vsync-paced (`Choreographer`) token reveal + incremental Markdown block patching (zero view teardown flicker!), floating **Scroll to bottom** pill, animated thinking dots, and instant **Stop**.
@@ -46,4 +46,4 @@ chmod +x build-apk.sh
 ./build-apk.sh
 ```
 
-The signed APK is output to `build/openrouter-chat-v1.3.0.apk`.
+The signed APK is output to `build/openrouter-chat-v1.4.0.apk`.

@@ -25,8 +25,9 @@ public final class OpenRouterAudioClient {
     private static final String APP_TITLE = "OpenChat";
 
     public static final String DEFAULT_STT_MODEL = "fish-audio/transcribe-2-pro:free";
-    public static final String DEFAULT_TTS_MODEL = "heygen/heygen-voice-1-turbo:free";
-    public static final String DEFAULT_TTS_VOICE = "nadine";
+    public static final String DEFAULT_TTS_MODEL = "fish-audio/s3-pro:free";
+    public static final String FALLBACK_TTS_MODEL = "fish-audio/s2.1-pro-free:free";
+    public static final String DEFAULT_TTS_VOICE = "";
 
     private OpenRouterAudioClient() {}
 
@@ -78,7 +79,7 @@ public final class OpenRouterAudioClient {
             int code = conn.getResponseCode();
             if (code < 200 || code >= 300) {
                 return new OpenRouterClient.ApiResult<>(false, null,
-                        SseParser.friendlyHttpError(code, readString(conn.getErrorStream())));
+                        "STT " + code + ": " + SseParser.friendlyHttpError(code, readString(conn.getErrorStream())));
             }
 
             String json = readString(conn.getInputStream());
@@ -87,7 +88,7 @@ public final class OpenRouterAudioClient {
             return new OpenRouterClient.ApiResult<>(true, text, null);
         } catch (Throwable t) {
             return new OpenRouterClient.ApiResult<>(false, null,
-                    t.getMessage() != null ? t.getMessage() : "STT request failed.");
+                    "STT error: " + (t.getMessage() != null ? t.getMessage() : "request failed"));
         } finally {
             if (conn != null) {
                 try { conn.disconnect(); } catch (Throwable ignored) {}
@@ -97,6 +98,7 @@ public final class OpenRouterAudioClient {
 
     /**
      * Synthesizes speech MP3 bytes via POST /api/v1/audio/speech.
+     * Omits "voice" when blank so models like fish-audio/s3-pro:free use their default natural voice.
      */
     public static OpenRouterClient.ApiResult<byte[]> synthesizeSpeechMp3(
             String apiKey, String ttsModel, String voice, String text) {
@@ -110,13 +112,13 @@ public final class OpenRouterAudioClient {
         try {
             String model = (ttsModel == null || ttsModel.trim().isEmpty())
                     ? DEFAULT_TTS_MODEL : ttsModel.trim();
-            String safeVoice = (voice == null || voice.trim().isEmpty())
-                    ? DEFAULT_TTS_VOICE : voice.trim();
 
             JSONObject body = new JSONObject();
             body.put("model", model);
             body.put("input", text.trim());
-            body.put("voice", safeVoice);
+            if (voice != null && !voice.trim().isEmpty()) {
+                body.put("voice", voice.trim());
+            }
             body.put("response_format", "mp3");
 
             byte[] payload = body.toString().getBytes(StandardCharsets.UTF_8);
@@ -141,17 +143,23 @@ public final class OpenRouterAudioClient {
             int code = conn.getResponseCode();
             if (code < 200 || code >= 300) {
                 return new OpenRouterClient.ApiResult<>(false, null,
-                        SseParser.friendlyHttpError(code, readString(conn.getErrorStream())));
+                        "TTS " + code + ": " + SseParser.friendlyHttpError(code, readString(conn.getErrorStream())));
             }
 
+            String contentType = conn.getContentType();
             byte[] audio = readBytes(conn.getInputStream());
             if (audio.length == 0) {
-                return new OpenRouterClient.ApiResult<>(false, null, "Empty audio returned.");
+                return new OpenRouterClient.ApiResult<>(false, null, "TTS returned empty audio.");
+            }
+            if (contentType != null && contentType.toLowerCase().contains("application/json")) {
+                String errJson = new String(audio, StandardCharsets.UTF_8);
+                return new OpenRouterClient.ApiResult<>(false, null,
+                        "TTS error: " + SseParser.extractErrorMessage(errJson));
             }
             return new OpenRouterClient.ApiResult<>(true, audio, null);
         } catch (Throwable t) {
             return new OpenRouterClient.ApiResult<>(false, null,
-                    t.getMessage() != null ? t.getMessage() : "TTS request failed.");
+                    "TTS error: " + (t.getMessage() != null ? t.getMessage() : "request failed"));
         } finally {
             if (conn != null) {
                 try { conn.disconnect(); } catch (Throwable ignored) {}
