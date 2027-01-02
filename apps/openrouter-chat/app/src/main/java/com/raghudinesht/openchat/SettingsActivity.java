@@ -78,6 +78,7 @@ public class SettingsActivity extends Activity {
                 Toast.makeText(this, "Enter your OpenRouter API key (sk-or-...)", Toast.LENGTH_SHORT).show();
                 return;
             }
+            hideKeyboard();
             boolean ok = keyStore.saveApiKey(raw);
             if (ok) {
                 etApiKey.setText("");
@@ -90,6 +91,7 @@ public class SettingsActivity extends Activity {
         });
 
         btnTestKey.setOnClickListener(v -> {
+            hideKeyboard();
             String candidate = etApiKey.getText().toString().trim();
             if (candidate.isEmpty()) candidate = keyStore.getApiKey();
             if (candidate.isEmpty()) {
@@ -131,7 +133,13 @@ public class SettingsActivity extends Activity {
                     .show();
         });
 
+        wireReasoningChip(R.id.chip_reason_off, SecureKeyStore.REASONING_OFF);
+        wireReasoningChip(R.id.chip_reason_low, SecureKeyStore.REASONING_LOW);
+        wireReasoningChip(R.id.chip_reason_med, SecureKeyStore.REASONING_MEDIUM);
+        wireReasoningChip(R.id.chip_reason_high, SecureKeyStore.REASONING_HIGH);
+
         findViewById(R.id.btn_save_prompt).setOnClickListener(v -> {
+            hideKeyboard();
             keyStore.setSystemPrompt(etSystemPrompt.getText().toString());
             Toast.makeText(this, "System prompt saved locally", Toast.LENGTH_SHORT).show();
         });
@@ -148,10 +156,43 @@ public class SettingsActivity extends Activity {
                         .show());
     }
 
+    private void wireReasoningChip(int id, final String effort) {
+        View chip = findViewById(id);
+        if (chip != null) {
+            chip.setOnClickListener(v -> {
+                keyStore.setReasoningEffort(effort);
+                updateReasoningChips();
+            });
+        }
+    }
+
+    private void updateReasoningChips() {
+        String active = keyStore.getReasoningEffort();
+        styleReasoningChip(R.id.chip_reason_off, SecureKeyStore.REASONING_OFF.equals(active));
+        styleReasoningChip(R.id.chip_reason_low, SecureKeyStore.REASONING_LOW.equals(active));
+        styleReasoningChip(R.id.chip_reason_med, SecureKeyStore.REASONING_MEDIUM.equals(active));
+        styleReasoningChip(R.id.chip_reason_high, SecureKeyStore.REASONING_HIGH.equals(active));
+    }
+
+    private void styleReasoningChip(int id, boolean selected) {
+        TextView tv = findViewById(id);
+        if (tv == null) return;
+        tv.setBackgroundResource(selected ? R.drawable.bg_think_chip_active : R.drawable.bg_chip);
+        tv.setTextColor(getColor(selected ? R.color.accent : R.color.text_secondary));
+    }
+
+    private void hideKeyboard() {
+        View focus = getCurrentFocus();
+        if (focus != null) {
+            android.view.inputmethod.InputMethodManager imm =
+                    (android.view.inputmethod.InputMethodManager) getSystemService(INPUT_METHOD_SERVICE);
+            if (imm != null) imm.hideSoftInputFromWindow(focus.getWindowToken(), 0);
+        }
+    }
+
     @Override
     protected void onPause() {
         super.onPause();
-        // Auto-save system prompt when leaving Settings if edited.
         if (keyStore != null && etSystemPrompt != null) {
             keyStore.setSystemPrompt(etSystemPrompt.getText().toString());
         }
@@ -168,6 +209,7 @@ public class SettingsActivity extends Activity {
         }
         String model = keyStore.getDefaultModel();
         tvDefaultModel.setText(ChatHelpers.shortModelName(model) + "  (" + model + ")");
+        updateReasoningChips();
     }
 
     @SuppressWarnings("deprecation")

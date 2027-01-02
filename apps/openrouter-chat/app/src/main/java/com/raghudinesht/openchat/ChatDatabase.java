@@ -16,7 +16,7 @@ import java.util.UUID;
 public final class ChatDatabase extends SQLiteOpenHelper {
 
     private static final String DB_NAME = "openchat.db";
-    private static final int DB_VERSION = 1;
+    private static final int DB_VERSION = 2;
 
     private static final String T_CONVS = "conversations";
     private static final String T_MSGS = "messages";
@@ -46,6 +46,8 @@ public final class ChatDatabase extends SQLiteOpenHelper {
                 + "conversation_id TEXT NOT NULL,"
                 + "role TEXT NOT NULL,"
                 + "content TEXT NOT NULL,"
+                + "reasoning TEXT NOT NULL DEFAULT '',"
+                + "reasoning_ms INTEGER NOT NULL DEFAULT 0,"
                 + "model_id TEXT,"
                 + "status TEXT NOT NULL,"
                 + "created_at INTEGER NOT NULL,"
@@ -58,7 +60,10 @@ public final class ChatDatabase extends SQLiteOpenHelper {
 
     @Override
     public void onUpgrade(SQLiteDatabase db, int oldVersion, int newVersion) {
-        // Future migrations go here without dropping user history.
+        if (oldVersion < 2) {
+            db.execSQL("ALTER TABLE " + T_MSGS + " ADD COLUMN reasoning TEXT NOT NULL DEFAULT ''");
+            db.execSQL("ALTER TABLE " + T_MSGS + " ADD COLUMN reasoning_ms INTEGER NOT NULL DEFAULT 0");
+        }
     }
 
     public Models.Conversation createConversation(String title, String modelId) {
@@ -154,17 +159,29 @@ public final class ChatDatabase extends SQLiteOpenHelper {
 
     public Models.Message addMessage(String conversationId, String role, String content,
                                      String modelId, String status) {
+        return addMessage(conversationId, role, content, "", 0L, modelId, status);
+    }
+
+    public Models.Message addMessage(String conversationId, String role, String content,
+                                     String reasoning, long reasoningMs,
+                                     String modelId, String status) {
         long now = System.currentTimeMillis();
         String id = UUID.randomUUID().toString();
         SQLiteDatabase db = getWritableDatabase();
+
+        String safeContent = content == null ? "" : content;
+        String safeReasoning = reasoning == null ? "" : reasoning;
+        String safeStatus = status == null ? Models.Message.STATUS_OK : status;
 
         ContentValues cv = new ContentValues();
         cv.put("id", id);
         cv.put("conversation_id", conversationId);
         cv.put("role", role);
-        cv.put("content", content == null ? "" : content);
+        cv.put("content", safeContent);
+        cv.put("reasoning", safeReasoning);
+        cv.put("reasoning_ms", reasoningMs);
         cv.put("model_id", modelId);
-        cv.put("status", status == null ? Models.Message.STATUS_OK : status);
+        cv.put("status", safeStatus);
         cv.put("created_at", now);
         db.insertOrThrow(T_MSGS, null, cv);
 
@@ -172,15 +189,21 @@ public final class ChatDatabase extends SQLiteOpenHelper {
         convUpdate.put("updated_at", now);
         db.update(T_CONVS, convUpdate, "id = ?", new String[]{conversationId});
 
-        return new Models.Message(id, conversationId, role,
-                content == null ? "" : content, modelId,
-                status == null ? Models.Message.STATUS_OK : status, now);
+        return new Models.Message(id, conversationId, role, safeContent, safeReasoning,
+                reasoningMs, modelId, safeStatus, now);
     }
 
     public void updateMessage(String messageId, String content, String status) {
+        updateMessage(messageId, content, "", 0L, status);
+    }
+
+    public void updateMessage(String messageId, String content, String reasoning,
+                              long reasoningMs, String status) {
         if (messageId == null) return;
         ContentValues cv = new ContentValues();
         cv.put("content", content == null ? "" : content);
+        cv.put("reasoning", reasoning == null ? "" : reasoning);
+        cv.put("reasoning_ms", Math.max(0L, reasoningMs));
         cv.put("status", status == null ? Models.Message.STATUS_OK : status);
         getWritableDatabase().update(T_MSGS, cv, "id = ?", new String[]{messageId});
     }
@@ -194,7 +217,7 @@ public final class ChatDatabase extends SQLiteOpenHelper {
         List<Models.Message> list = new ArrayList<>();
         if (conversationId == null) return list;
         Cursor c = getReadableDatabase().rawQuery(
-                "SELECT id, conversation_id, role, content, model_id, status, created_at "
+                "SELECT id, conversation_id, role, content, reasoning, reasoning_ms, model_id, status, created_at "
                         + "FROM " + T_MSGS + " WHERE conversation_id = ? "
                         + "ORDER BY created_at ASC, rowid ASC",
                 new String[]{conversationId});
@@ -206,8 +229,10 @@ public final class ChatDatabase extends SQLiteOpenHelper {
                         c.getString(2),
                         c.getString(3),
                         c.getString(4),
-                        c.getString(5),
-                        c.getLong(6)
+                        c.getLong(5),
+                        c.getString(6),
+                        c.getString(7),
+                        c.getLong(8)
                 ));
             }
         } finally {

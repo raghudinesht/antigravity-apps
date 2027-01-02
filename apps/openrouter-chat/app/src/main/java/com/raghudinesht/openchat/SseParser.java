@@ -2,7 +2,7 @@ package com.raghudinesht.openchat;
 
 /**
  * Pure Java parser for OpenRouter Server-Sent Events (SSE) chat completion chunks
- * and JSON error payloads. Zero external dependencies so it is directly JVM-testable.
+ * (both content and reasoning deltas) and JSON error payloads.
  */
 public final class SseParser {
 
@@ -10,29 +10,39 @@ public final class SseParser {
         public final boolean done;
         public final boolean ignore;
         public final String deltaContent;
+        public final String deltaReasoning;
         public final String errorMessage;
 
-        private Event(boolean done, boolean ignore, String deltaContent, String errorMessage) {
+        private Event(boolean done, boolean ignore, String deltaContent,
+                      String deltaReasoning, String errorMessage) {
             this.done = done;
             this.ignore = ignore;
             this.deltaContent = deltaContent;
+            this.deltaReasoning = deltaReasoning;
             this.errorMessage = errorMessage;
         }
 
         public static Event doneEvent() {
-            return new Event(true, false, null, null);
+            return new Event(true, false, null, null, null);
         }
 
         public static Event ignored() {
-            return new Event(false, true, null, null);
+            return new Event(false, true, null, null, null);
+        }
+
+        public static Event content(String content, String reasoning) {
+            boolean hasC = content != null && !content.isEmpty();
+            boolean hasR = reasoning != null && !reasoning.isEmpty();
+            if (!hasC && !hasR) return ignored();
+            return new Event(false, false, hasC ? content : null, hasR ? reasoning : null, null);
         }
 
         public static Event delta(String text) {
-            return new Event(false, false, text, null);
+            return content(text, null);
         }
 
         public static Event error(String message) {
-            return new Event(false, false, null, message);
+            return new Event(false, false, null, null, message);
         }
     }
 
@@ -45,7 +55,6 @@ public final class SseParser {
         if (rawLine == null) return Event.ignored();
         String line = rawLine.trim();
         if (line.isEmpty() || line.startsWith(":")) {
-            // Blank delimiter or SSE comment keepalive (e.g. ": OPENROUTER PROCESSING").
             return Event.ignored();
         }
         if (!line.startsWith("data:")) {
@@ -59,21 +68,60 @@ public final class SseParser {
             return Event.doneEvent();
         }
 
-        // Check for mid-stream error object.
         String err = extractErrorMessage(payload);
         if (err != null && !err.isEmpty()) {
             return Event.error(err);
         }
 
-        // Extract choices[0].delta.content (or choices[0].message.content fallback).
+        // Extract reasoning deltas (OpenRouter unified delta.reasoning, provider reasoning_content, or reasoning_details).
+        String reasoning = extractNestedString(payload, "delta", "reasoning");
+        if (reasoning == null || reasoning.isEmpty()) {
+            reasoning = extractNestedString(payload, "delta", "reasoning_content");
+        }
+        if (reasoning == null || reasoning.isEmpty()) {
+            reasoning = extractReasoningDetailsText(payload);
+        }
+
+        // Extract content deltas (or choices[0].message.content fallback).
         String content = extractNestedString(payload, "delta", "content");
         if (content == null) {
             content = extractNestedString(payload, "message", "content");
         }
-        if (content != null && !content.isEmpty()) {
-            return Event.delta(content);
+
+        return Event.content(content, reasoning);
+    }
+
+    /**
+     * Extracts text/summary from OpenRouter's reasoning_details array if present.
+     */
+    static String extractReasoningDetailsText(String json) {
+        int keyIdx = findKey(json, "reasoning_details", 0);
+        if (keyIdx < 0) return null;
+        int arrStart = skipWhitespace(json, keyIdx);
+        if (arrStart >= json.length() || json.charAt(arrStart) != '[') return null;
+
+        int arrEnd = findMatchingBracket(json, arrStart);
+        if (arrEnd < 0) arrEnd = json.length();
+        String arr = json.substring(arrStart, arrEnd);
+
+        StringBuilder sb = new StringBuilder();
+        int i = 0;
+        while (i < arr.length()) {
+            int objStart = arr.indexOf('{', i);
+            if (objStart < 0) break;
+            int objEnd = findMatchingBrace(arr, objStart);
+            if (objEnd < 0) break;
+            String obj = arr.substring(objStart, objEnd);
+            String text = extractDirectString(obj, "text");
+            if (text == null || text.isEmpty()) {
+                text = extractDirectString(obj, "summary");
+            }
+            if (text != null && !text.isEmpty()) {
+                sb.append(text);
+            }
+            i = objEnd;
         }
-        return Event.ignored();
+        return sb.length() > 0 ? sb.toString() : null;
     }
 
     /**
@@ -96,7 +144,6 @@ public final class SseParser {
             if (endObj < 0) endObj = json.length();
             String errObj = json.substring(valStart, endObj);
 
-            // Prefer nested metadata.raw if present and concise.
             String msg = extractDirectString(errObj, "message");
             String metaRaw = extractNestedString(errObj, "metadata", "raw");
             if (msg != null && !msg.isEmpty()) {
@@ -111,9 +158,6 @@ public final class SseParser {
         return null;
     }
 
-    /**
-     * Maps HTTP status codes to clear user-facing messages.
-     */
     public static String friendlyHttpError(int statusCode, String rawBody) {
         String extracted = extractErrorMessage(rawBody);
         switch (statusCode) {
@@ -227,6 +271,28 @@ public final class SseParser {
                 depth++;
                 i++;
             } else if (c == '}') {
+                depth--;
+                i++;
+                if (depth == 0) return i;
+            } else {
+                i++;
+            }
+        }
+        return -1;
+    }
+
+    private static int findMatchingBracket(String json, int openIdx) {
+        int depth = 0;
+        int i = openIdx;
+        int n = json.length();
+        while (i < n) {
+            char c = json.charAt(i);
+            if (c == '"') {
+                i = advancePastString(json, i);
+            } else if (c == '[') {
+                depth++;
+                i++;
+            } else if (c == ']') {
                 depth--;
                 i++;
                 if (depth == 0) return i;

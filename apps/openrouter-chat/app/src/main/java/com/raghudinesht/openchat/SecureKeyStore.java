@@ -38,8 +38,14 @@ public final class SecureKeyStore {
     private static final String PREF_DEFAULT_MODEL = "default_model";
     private static final String PREF_SYSTEM_PROMPT = "system_prompt";
     private static final String PREF_CACHED_MODELS = "cached_models_json";
+    private static final String PREF_REASONING_EFFORT = "reasoning_effort";
+    private static final String PREF_FREE_ONLY = "models_free_only";
 
     public static final String FALLBACK_DEFAULT_MODEL = "anthropic/claude-sonnet-4";
+    public static final String REASONING_OFF = "off";
+    public static final String REASONING_LOW = "low";
+    public static final String REASONING_MEDIUM = "medium";
+    public static final String REASONING_HIGH = "high";
 
     private final SharedPreferences prefs;
 
@@ -74,7 +80,6 @@ public final class SecureKeyStore {
             prefs.edit().putString(PREF_API_KEY_ENC, encoded).apply();
             return true;
         } catch (Throwable ignored) {
-            // Do not silently fall back to plaintext storage.
             return false;
         }
     }
@@ -115,6 +120,30 @@ public final class SecureKeyStore {
     public void setDefaultModel(String modelId) {
         if (modelId == null || modelId.trim().isEmpty()) return;
         prefs.edit().putString(PREF_DEFAULT_MODEL, modelId.trim()).apply();
+    }
+
+    public String getReasoningEffort() {
+        String e = prefs.getString(PREF_REASONING_EFFORT, REASONING_OFF);
+        if (REASONING_LOW.equals(e) || REASONING_MEDIUM.equals(e) || REASONING_HIGH.equals(e)) {
+            return e;
+        }
+        return REASONING_OFF;
+    }
+
+    public void setReasoningEffort(String effort) {
+        String normalized = REASONING_OFF;
+        if (REASONING_LOW.equals(effort) || REASONING_MEDIUM.equals(effort) || REASONING_HIGH.equals(effort)) {
+            normalized = effort;
+        }
+        prefs.edit().putString(PREF_REASONING_EFFORT, normalized).apply();
+    }
+
+    public boolean isModelsFreeOnly() {
+        return prefs.getBoolean(PREF_FREE_ONLY, false);
+    }
+
+    public void setModelsFreeOnly(boolean freeOnly) {
+        prefs.edit().putBoolean(PREF_FREE_ONLY, freeOnly).apply();
     }
 
     public String getSystemPrompt() {
@@ -173,6 +202,7 @@ public final class SecureKeyStore {
 
     public static List<Models.ModelInfo> curatedDefaultModels() {
         List<Models.ModelInfo> defaults = new ArrayList<>();
+        defaults.add(new Models.ModelInfo("openrouter/free", "Free Models Router", true, 200000, "FREE"));
         defaults.add(new Models.ModelInfo("openrouter/auto", "OpenRouter Auto", false, 200000, "Best match"));
         defaults.add(new Models.ModelInfo("anthropic/claude-sonnet-4", "Claude Sonnet 4", false, 200000, "Balanced"));
         defaults.add(new Models.ModelInfo("anthropic/claude-3.5-haiku", "Claude 3.5 Haiku", false, 200000, "Fast"));

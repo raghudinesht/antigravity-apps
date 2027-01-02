@@ -60,6 +60,24 @@ public final class OpenChatUnitTests {
                 "{\"error\":{\"message\":\"Provider returned error\",\"metadata\":{\"raw\":\"quota exceeded\"}}}");
         assertEq("nested error metadata", "Provider returned error (quota exceeded)", errWithMeta);
 
+        SseParser.Event reason1 = SseParser.parseLine(
+                "data: {\"choices\":[{\"delta\":{\"reasoning\":\"Let me think…\"}}]}");
+        assertEq("delta reasoning", "Let me think…", reason1.deltaReasoning);
+        assertEq("delta reasoning no content", "null", String.valueOf(reason1.deltaContent));
+
+        SseParser.Event reason2 = SseParser.parseLine(
+                "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"Step 1\"}}]}");
+        assertEq("delta reasoning_content", "Step 1", reason2.deltaReasoning);
+
+        SseParser.Event reason3 = SseParser.parseLine(
+                "data: {\"choices\":[{\"delta\":{\"reasoning_details\":[{\"type\":\"reasoning.text\",\"text\":\"Analyzing \"}]}}]}");
+        assertEq("delta reasoning_details text", "Analyzing ", reason3.deltaReasoning);
+
+        SseParser.Event reasonAndContent = SseParser.parseLine(
+                "data: {\"choices\":[{\"delta\":{\"reasoning\":\"Hmm\",\"content\":\"Answer\"}}]}");
+        assertEq("both reasoning", "Hmm", reasonAndContent.deltaReasoning);
+        assertEq("both content", "Answer", reasonAndContent.deltaContent);
+
         assertTrue("friendly 401", SseParser.friendlyHttpError(401, "").contains("Invalid OpenRouter API key"));
         assertTrue("friendly 402", SseParser.friendlyHttpError(402, "").contains("credits"));
         assertTrue("friendly 429", SseParser.friendlyHttpError(429, "").contains("Rate limit"));
@@ -101,6 +119,13 @@ public final class OpenChatUnitTests {
         assertEq("group today", ChatHelpers.GROUP_TODAY, ChatHelpers.dateGroup(now - 60_000L, now));
         assertEq("group yesterday", ChatHelpers.GROUP_YESTERDAY, ChatHelpers.dateGroup(now - 24L * 3600_000L, now));
         assertEq("group older", ChatHelpers.GROUP_OLDER, ChatHelpers.dateGroup(now - 30L * 86_400_000L, now));
+
+        assertEq("dur sub-sec", "0.4s", ChatHelpers.formatDurationMs(420));
+        assertEq("dur sec", "4s", ChatHelpers.formatDurationMs(4_200));
+        assertEq("dur min", "1m 15s", ChatHelpers.formatDurationMs(75_000));
+        assertEq("rel now", "now", ChatHelpers.relativeTime(now - 10_000L, now));
+        assertEq("rel mins", "5m", ChatHelpers.relativeTime(now - 5L * 60_000L, now));
+        assertEq("rel hrs", "2h", ChatHelpers.relativeTime(now - 2L * 3_600_000L, now));
 
         assertEq("mask empty", "", ChatHelpers.maskApiKey(""));
         assertEq("mask short", "••••••••", ChatHelpers.maskApiKey("sk-123"));

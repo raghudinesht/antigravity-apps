@@ -25,14 +25,15 @@ import android.widget.LinearLayout;
 import android.widget.TextView;
 import android.widget.Toast;
 
+import java.util.ArrayList;
 import java.util.List;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
 /**
- * Renders assistant Markdown into clean, Claude-inspired editorial Android views:
- * headings, bold/italic/strikethrough, inline code pills, bullets, numbered lists,
- * blockquotes, links, dividers, and horizontally scrollable copyable code cards.
+ * Renders assistant Markdown into clean, Claude-inspired editorial Android views.
+ * Uses incremental block patching during streaming so completed paragraphs and code
+ * cards are NEVER torn down or rebuilt — keeping streaming silky 60fps.
  */
 public final class MarkdownViewBuilder {
 
@@ -44,33 +45,128 @@ public final class MarkdownViewBuilder {
     private static final Pattern STRIKE = Pattern.compile("~~(.+?)~~");
     private static final Pattern ORDERED_LIST = Pattern.compile("^(\\s*)(\\d+)\\.\\s+(.*)$");
 
+    private static final String TAG_PROSE = "prose_view";
+    private static final String TAG_CODE_CARD = "code_card";
+    private static final String TAG_CODE_TEXT = "code_text";
+    private static final String TAG_CODE_LANG = "code_lang";
+    private static final String TAG_DIVIDER = "divider_view";
+
+    /**
+     * Stateful holder storing the previously rendered block signatures on a container
+     * so streaming updates only patch the trailing block in place.
+     */
+    private static final class BlockHolder {
+        final MarkdownParser.BlockType type;
+        final String language;
+        String content;
+        final View rootView;
+        final TextView textView;
+        final TextView langView;
+        final String[] latestCodeRef;
+
+        BlockHolder(MarkdownParser.BlockType type, String language, String content,
+                    View rootView, TextView textView, TextView langView, String[] latestCodeRef) {
+            this.type = type;
+            this.language = language;
+            this.content = content;
+            this.rootView = rootView;
+            this.textView = textView;
+            this.langView = langView;
+            this.latestCodeRef = latestCodeRef;
+        }
+    }
+
     private MarkdownViewBuilder() {}
 
+    /**
+     * Incrementally renders markdown into container without removing unchanged views.
+     */
+    @SuppressWarnings("unchecked")
     public static void renderInto(Context ctx, LinearLayout container, String markdown, boolean selectable) {
-        container.removeAllViews();
-        if (markdown == null || markdown.isEmpty()) return;
+        if (markdown == null || markdown.isEmpty()) {
+            container.removeAllViews();
+            container.setTag(null);
+            return;
+        }
 
         List<MarkdownParser.Block> blocks = MarkdownParser.parseBlocks(markdown);
-        int gap = dp(ctx, 10);
+        List<BlockHolder> existing = (container.getTag() instanceof List)
+                ? (List<BlockHolder>) container.getTag()
+                : new ArrayList<>();
 
-        for (int i = 0; i < blocks.size(); i++) {
-            MarkdownParser.Block block = blocks.get(i);
-            View child;
-            switch (block.type) {
-                case CODE:
-                    child = buildCodeCard(ctx, block.language, block.content);
-                    break;
-                case DIVIDER:
-                    child = buildDivider(ctx);
-                    break;
-                default:
-                    child = buildProseView(ctx, block.content, selectable);
-                    break;
+        int gap = dp(ctx, 10);
+        int common = Math.min(existing.size(), blocks.size());
+        int firstDiff = common;
+
+        // Keep every leading block whose type & language match; patch content in place if changed.
+        for (int i = 0; i < common; i++) {
+            BlockHolder h = existing.get(i);
+            MarkdownParser.Block b = blocks.get(i);
+            if (h.type != b.type || (b.type == MarkdownParser.BlockType.CODE && !safeEq(h.language, b.language))) {
+                firstDiff = i;
+                break;
             }
+            if (!safeEq(h.content, b.content)) {
+                updateHolderContent(ctx, h, b, selectable);
+            } else if (selectable && b.type == MarkdownParser.BlockType.PROSE && h.textView != null && !h.textView.isTextSelectable()) {
+                h.textView.setTextIsSelectable(true);
+                h.textView.setMovementMethod(LinkMovementMethod.getInstance());
+            }
+        }
+
+        // Remove only stale trailing views if block structure shrank or switched type.
+        for (int i = container.getChildCount() - 1; i >= firstDiff; i--) {
+            container.removeViewAt(i);
+        }
+        while (existing.size() > firstDiff) {
+            existing.remove(existing.size() - 1);
+        }
+
+        // Append newly started blocks.
+        for (int i = firstDiff; i < blocks.size(); i++) {
+            MarkdownParser.Block b = blocks.get(i);
+            BlockHolder h = createHolder(ctx, b, selectable);
             LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
             if (i > 0) lp.topMargin = gap;
-            container.addView(child, lp);
+            container.addView(h.rootView, lp);
+            existing.add(h);
+        }
+
+        container.setTag(existing);
+    }
+
+    private static void updateHolderContent(Context ctx, BlockHolder h, MarkdownParser.Block b, boolean selectable) {
+        h.content = b.content;
+        if (b.type == MarkdownParser.BlockType.PROSE && h.textView != null) {
+            h.textView.setText(formatProse(ctx, b.content));
+            if (selectable && !h.textView.isTextSelectable()) {
+                h.textView.setTextIsSelectable(true);
+                h.textView.setMovementMethod(LinkMovementMethod.getInstance());
+            }
+        } else if (b.type == MarkdownParser.BlockType.CODE && h.textView != null) {
+            if (h.latestCodeRef != null) h.latestCodeRef[0] = b.content;
+            h.textView.setText(b.content);
+            if (h.langView != null) {
+                h.langView.setText(b.language != null && !b.language.isEmpty() ? b.language : "code");
+            }
+        }
+    }
+
+    private static BlockHolder createHolder(Context ctx, MarkdownParser.Block b, boolean selectable) {
+        switch (b.type) {
+            case CODE:
+                return createCodeCardHolder(ctx, b.language, b.content);
+            case DIVIDER: {
+                View d = buildDivider(ctx);
+                d.setTag(TAG_DIVIDER);
+                return new BlockHolder(MarkdownParser.BlockType.DIVIDER, "", "", d, null, null, null);
+            }
+            default: {
+                TextView tv = buildProseView(ctx, b.content, selectable);
+                tv.setTag(TAG_PROSE);
+                return new BlockHolder(MarkdownParser.BlockType.PROSE, "", b.content, tv, tv, null, null);
+            }
         }
     }
 
@@ -95,12 +191,14 @@ public final class MarkdownViewBuilder {
         return tv;
     }
 
-    private static View buildCodeCard(final Context ctx, String lang, final String code) {
+    private static BlockHolder createCodeCardHolder(final Context ctx, String lang, final String code) {
+        final String[] codeRef = new String[]{code == null ? "" : code};
+
         LinearLayout card = new LinearLayout(ctx);
+        card.setTag(TAG_CODE_CARD);
         card.setOrientation(LinearLayout.VERTICAL);
         card.setBackgroundResource(R.drawable.bg_code_card);
 
-        // Header bar with language label + Copy button
         LinearLayout header = new LinearLayout(ctx);
         header.setOrientation(LinearLayout.HORIZONTAL);
         header.setGravity(Gravity.CENTER_VERTICAL);
@@ -108,12 +206,12 @@ public final class MarkdownViewBuilder {
         header.setPadding(dp(ctx, 14), dp(ctx, 8), dp(ctx, 10), dp(ctx, 8));
 
         TextView langLabel = new TextView(ctx);
+        langLabel.setTag(TAG_CODE_LANG);
         langLabel.setText(lang != null && !lang.isEmpty() ? lang : "code");
         langLabel.setTextColor(ctx.getColor(R.color.text_secondary));
         langLabel.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f);
         langLabel.setTypeface(Typeface.MONOSPACE);
-        LinearLayout.LayoutParams langLp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
-        header.addView(langLabel, langLp);
+        header.addView(langLabel, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
 
         final TextView copyBtn = new TextView(ctx);
         copyBtn.setText("Copy");
@@ -124,7 +222,7 @@ public final class MarkdownViewBuilder {
         copyBtn.setOnClickListener(v -> {
             ClipboardManager cm = (ClipboardManager) ctx.getSystemService(Context.CLIPBOARD_SERVICE);
             if (cm != null) {
-                cm.setPrimaryClip(ClipData.newPlainText("Code", code));
+                cm.setPrimaryClip(ClipData.newPlainText("Code", codeRef[0]));
                 Toast.makeText(ctx, "Code copied", Toast.LENGTH_SHORT).show();
                 copyBtn.setText("Copied");
                 copyBtn.setTextColor(ctx.getColor(R.color.status_ok));
@@ -142,7 +240,8 @@ public final class MarkdownViewBuilder {
         scroll.setHorizontalScrollBarEnabled(false);
 
         TextView codeView = new TextView(ctx);
-        codeView.setText(code);
+        codeView.setTag(TAG_CODE_TEXT);
+        codeView.setText(codeRef[0]);
         codeView.setTextColor(ctx.getColor(R.color.text_code));
         codeView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f);
         codeView.setTypeface(Typeface.MONOSPACE);
@@ -154,7 +253,12 @@ public final class MarkdownViewBuilder {
         card.addView(scroll, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 
-        return card;
+        return new BlockHolder(MarkdownParser.BlockType.CODE, lang, codeRef[0], card, codeView, langLabel, codeRef);
+    }
+
+    private static boolean safeEq(String a, String b) {
+        if (a == null) return b == null;
+        return a.equals(b);
     }
 
     private static CharSequence formatProse(Context ctx, String raw) {
@@ -218,7 +322,6 @@ public final class MarkdownViewBuilder {
         int start = out.length();
         out.append(text);
 
-        // Apply spans cleanly from highest-precedence inline syntax outward.
         applyPatternReplace(out, start, LINK_PATTERN, (sb, m) -> {
             String label = m.group(1);
             String url = m.group(2);
@@ -272,31 +375,23 @@ public final class MarkdownViewBuilder {
     }
 
     private static void applyPatternReplace(SpannableStringBuilder sb, int from, Pattern p, Replacer r) {
-        // Iterate from end to start? Even simpler: collect matches relative to substring [from, end).
         String slice = sb.subSequence(from, sb.length()).toString();
         Matcher m = p.matcher(slice);
-        int delta = 0;
-        // Re-run cleanly from the right by storing ranges first.
-        java.util.List<int[]> ranges = new java.util.ArrayList<>();
+        List<int[]> ranges = new ArrayList<>();
         while (m.find()) {
             ranges.add(new int[]{from + m.start(), from + m.end()});
         }
         for (int i = ranges.size() - 1; i >= 0; i--) {
             int rs = ranges.get(i)[0];
             int re = ranges.get(i)[1];
-            Matcher local = p.matcher(sb.subSequence(rs, re).toString());
-            if (local.matches()) {
-                String seg = sb.subSequence(rs, re).toString();
-                // Shift by copying local match via a tiny wrapper buffer then splice with spans preserved.
-                SpannableStringBuilder tmp = new SpannableStringBuilder(seg);
-                Matcher tm = p.matcher(tmp.toString());
-                if (tm.matches()) {
-                    r.apply(tmp, tm);
-                    sb.replace(rs, re, tmp);
-                }
+            String seg = sb.subSequence(rs, re).toString();
+            SpannableStringBuilder tmp = new SpannableStringBuilder(seg);
+            Matcher tm = p.matcher(tmp.toString());
+            if (tm.matches()) {
+                r.apply(tmp, tm);
+                sb.replace(rs, re, tmp);
             }
         }
-        delta += 0;
     }
 
     public static int dp(Context ctx, int value) {

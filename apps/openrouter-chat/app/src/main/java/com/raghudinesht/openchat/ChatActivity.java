@@ -17,6 +17,7 @@ import android.text.InputType;
 import android.text.TextUtils;
 import android.text.TextWatcher;
 import android.util.TypedValue;
+import android.view.Choreographer;
 import android.view.Gravity;
 import android.view.HapticFeedbackConstants;
 import android.view.View;
@@ -24,11 +25,11 @@ import android.view.ViewGroup;
 import android.view.Window;
 import android.view.WindowInsets;
 import android.view.WindowInsetsController;
-import android.view.animation.DecelerateInterpolator;
 import android.view.inputmethod.InputMethodManager;
 import android.widget.EditText;
 import android.widget.FrameLayout;
 import android.widget.ImageButton;
+import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
 import android.widget.TextView;
@@ -47,15 +48,14 @@ public class ChatActivity extends Activity {
     private static final String STATE_MODEL_ID = "state_model_id";
     private static final String STATE_DRAFT = "state_draft";
 
-    private static final long STREAM_RENDER_INTERVAL_MS = 55L;
-
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
+    private final Choreographer choreographer = Choreographer.getInstance();
 
     private SecureKeyStore keyStore;
     private ChatDatabase db;
 
     // Main UI
-    private View rootContainer;
+    private SwipeDrawerLayout rootLayout;
     private TextView modelChipText;
     private ScrollView chatScroll;
     private LinearLayout welcomeContainer;
@@ -63,36 +63,119 @@ public class ChatActivity extends Activity {
     private LinearLayout noKeyCard;
     private LinearLayout starterChipsContainer;
     private LinearLayout messagesContainer;
+    private View composerOuter;
     private EditText inputComposer;
     private ImageButton btnSend;
+    private View btnThinkToggle;
+    private ImageView ivThinkIcon;
+    private TextView tvThinkLabel;
     private View offlineKeyHint;
+    private ImageButton btnScrollBottom;
 
-    // Slide-out History Drawer
-    private FrameLayout drawerOverlay;
-    private View drawerScrim;
-    private LinearLayout drawerPanel;
+    // Drawer Views
     private EditText drawerSearch;
     private LinearLayout drawerHistoryList;
     private View drawerKeyDot;
     private TextView drawerKeyStatus;
-    private boolean drawerOpen = false;
 
     // Active state
     private String currentConvId = null;
     private String currentModelId = SecureKeyStore.FALLBACK_DEFAULT_MODEL;
     private List<Models.Message> currentMessages = new ArrayList<>();
+    private boolean userScrolledUp = false;
+    private int lastKeyboardInset = 0;
 
-    // Streaming state
+    // Smooth vsync-paced streaming state
     private OpenRouterClient.StreamHandle activeStream = null;
     private boolean isStreaming = false;
-    private String streamingMessageId = null;
-    private LinearLayout streamingContentBox = null;
-    private View streamingTypingRow = null;
-    private View streamingActionsRow = null;
-    private TextView streamingStatusText = null;
-    private StringBuilder streamingBuffer = new StringBuilder();
-    private boolean streamRenderScheduled = false;
+    private Models.Message streamingMsgObj = null;
+    private AssistantViews streamingViews = null;
+    private final StringBuilder rawContentBuffer = new StringBuilder();
+    private final StringBuilder rawReasoningBuffer = new StringBuilder();
+    private int displayedContentLen = 0;
+    private int displayedReasoningLen = 0;
+    private boolean frameCallbackActive = false;
+    private boolean streamFinishedPending = false;
+    private String pendingFinishStatus = null;
+    private String pendingFinishNote = null;
+    private long pendingReasoningMs = 0L;
+    private long liveReasoningStartMs = 0L;
+    private boolean reasoningCollapsedOnContent = false;
     private Runnable typingAnimator = null;
+    private Runnable thinkingTimer = null;
+
+    private final Choreographer.FrameCallback streamFrameCallback = new Choreographer.FrameCallback() {
+        @Override
+        public void doFrame(long frameTimeNanos) {
+            frameCallbackActive = false;
+            if (!isStreaming || streamingViews == null) return;
+
+            boolean didUpdate = false;
+
+            // Smoothly reveal reasoning text
+            int rTarget = rawReasoningBuffer.length();
+            if (displayedReasoningLen < rTarget) {
+                int step = computeRevealStep(rTarget - displayedReasoningLen);
+                displayedReasoningLen = Math.min(rTarget, displayedReasoningLen + step);
+                if (streamingViews.reasoningText != null) {
+                    streamingViews.reasoningCard.setVisibility(View.VISIBLE);
+                    streamingViews.reasoningText.setText(rawReasoningBuffer.subSequence(0, displayedReasoningLen));
+                }
+                didUpdate = true;
+            }
+
+            // Smoothly reveal content text (liquid-ink pacing!)
+            int cTarget = rawContentBuffer.length();
+            if (displayedContentLen < cTarget) {
+                if (streamingViews.typingRow.getVisibility() == View.VISIBLE) {
+                    stopTypingAnimation();
+                    streamingViews.typingRow.setVisibility(View.GONE);
+                }
+                if (rawReasoningBuffer.length() > 0 && !reasoningCollapsedOnContent) {
+                    reasoningCollapsedOnContent = true;
+                    stopThinkingTimer();
+                    long elapsed = liveReasoningStartMs > 0
+                            ? Math.max(0L, System.currentTimeMillis() - liveReasoningStartMs) : 0L;
+                    updateReasoningHeaderLabel(streamingViews, false, elapsed);
+                    setReasoningExpanded(streamingViews, false, true);
+                }
+                int step = computeRevealStep(cTarget - displayedContentLen);
+                displayedContentLen = Math.min(cTarget, displayedContentLen + step);
+                String visible = rawContentBuffer.substring(0, displayedContentLen);
+                MarkdownViewBuilder.renderInto(ChatActivity.this, streamingViews.contentBox, visible, false);
+                didUpdate = true;
+            }
+
+            if (didUpdate && !userScrolledUp) {
+                scrollToBottomInstant();
+            }
+
+            if (displayedContentLen < rawContentBuffer.length() || displayedReasoningLen < rawReasoningBuffer.length()) {
+                scheduleNextFrame();
+            } else if (streamFinishedPending) {
+                finalizeStreamUI();
+            }
+        }
+    };
+
+    /**
+     * Paces SSE burst chunks into silky 60fps frames: gentle trickle when buffer is small,
+     * faster catch-up when a provider sends large bursts so it never falls behind.
+     */
+    private static int computeRevealStep(int backlog) {
+        if (backlog <= 3) return backlog;
+        if (backlog <= 14) return 2;
+        if (backlog <= 40) return Math.max(3, backlog / 7);
+        if (backlog <= 120) return Math.max(6, backlog / 6);
+        return Math.max(16, backlog / 4);
+    }
+
+    private void scheduleNextFrame() {
+        if (!frameCallbackActive) {
+            frameCallbackActive = true;
+            choreographer.postFrameCallback(streamFrameCallback);
+        }
+    }
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -100,9 +183,9 @@ public class ChatActivity extends Activity {
         try {
             setContentView(R.layout.activity_chat);
 
-            rootContainer = findViewById(R.id.root_container);
-            applyWindowInsets(rootContainer);
-            configureSystemBars(rootContainer);
+            rootLayout = findViewById(R.id.root_container);
+            applyWindowInsets(rootLayout);
+            configureSystemBars(rootLayout);
 
             keyStore = new SecureKeyStore(this);
             db = new ChatDatabase(this);
@@ -120,6 +203,7 @@ public class ChatActivity extends Activity {
             }
 
             updateModelChip();
+            updateThinkChip();
             updateComposerButton();
             updateKeyIndicators();
 
@@ -137,13 +221,20 @@ public class ChatActivity extends Activity {
     @Override
     protected void onResume() {
         super.onResume();
-        if (keyStore == null) return;
-        // Reflect any API key or default model updates made in Settings.
+        if (keyStore == null || db == null) return;
+        // Reset cleanly if user cleared all history while in Settings.
+        if (currentConvId != null && db.getConversation(currentConvId) == null) {
+            currentConvId = null;
+            currentMessages.clear();
+            showWelcomeState();
+        }
         if (currentConvId == null) {
             currentModelId = keyStore.getDefaultModel();
         }
         updateModelChip();
+        updateThinkChip();
         updateKeyIndicators();
+        refreshDrawerHistory(drawerSearch.getText().toString());
         if (currentMessages.isEmpty()) {
             showWelcomeState();
         }
@@ -162,6 +253,11 @@ public class ChatActivity extends Activity {
     @Override
     protected void onDestroy() {
         stopTypingAnimation();
+        stopThinkingTimer();
+        if (frameCallbackActive) {
+            choreographer.removeFrameCallback(streamFrameCallback);
+            frameCallbackActive = false;
+        }
         if (isFinishing() && activeStream != null) {
             activeStream.cancel();
             activeStream = null;
@@ -172,8 +268,8 @@ public class ChatActivity extends Activity {
     @SuppressWarnings("deprecation")
     @Override
     public void onBackPressed() {
-        if (drawerOpen) {
-            closeDrawer();
+        if (rootLayout != null && rootLayout.isDrawerOpen()) {
+            rootLayout.close();
             return;
         }
         super.onBackPressed();
@@ -187,23 +283,38 @@ public class ChatActivity extends Activity {
         noKeyCard = findViewById(R.id.no_key_card);
         starterChipsContainer = findViewById(R.id.starter_chips_container);
         messagesContainer = findViewById(R.id.messages_container);
+        composerOuter = findViewById(R.id.composer_outer);
         inputComposer = findViewById(R.id.et_composer);
         btnSend = findViewById(R.id.btn_send);
+        btnThinkToggle = findViewById(R.id.btn_think_toggle);
+        ivThinkIcon = findViewById(R.id.iv_think_icon);
+        tvThinkLabel = findViewById(R.id.tv_think_label);
         offlineKeyHint = findViewById(R.id.tv_no_key_hint);
+        btnScrollBottom = findViewById(R.id.btn_scroll_bottom);
 
-        drawerOverlay = findViewById(R.id.drawer_overlay);
-        drawerScrim = findViewById(R.id.drawer_scrim);
-        drawerPanel = findViewById(R.id.drawer_panel);
+        View overlay = findViewById(R.id.drawer_overlay);
+        View scrim = findViewById(R.id.drawer_scrim);
+        View panel = findViewById(R.id.drawer_panel);
         drawerSearch = findViewById(R.id.et_drawer_search);
         drawerHistoryList = findViewById(R.id.drawer_history_list);
         drawerKeyDot = findViewById(R.id.drawer_key_dot);
         drawerKeyStatus = findViewById(R.id.tv_drawer_key_status);
+
+        rootLayout.bindViews(overlay, scrim, panel, new SwipeDrawerLayout.DrawerListener() {
+            @Override
+            public void onDrawerWillOpen() {
+                hideKeyboard();
+                refreshDrawerHistory(drawerSearch.getText().toString());
+            }
+            @Override public void onDrawerOpened() {}
+            @Override public void onDrawerClosed() {}
+        });
     }
 
     private void wireEvents() {
         findViewById(R.id.btn_menu).setOnClickListener(v -> {
             haptic(v);
-            openDrawer();
+            rootLayout.toggle();
         });
 
         findViewById(R.id.btn_new_chat).setOnClickListener(v -> {
@@ -221,6 +332,11 @@ public class ChatActivity extends Activity {
             openSettings();
         });
 
+        btnThinkToggle.setOnClickListener(v -> {
+            haptic(v);
+            showReasoningEffortDialog();
+        });
+
         btnSend.setOnClickListener(v -> {
             haptic(v);
             if (isStreaming) {
@@ -230,26 +346,51 @@ public class ChatActivity extends Activity {
             }
         });
 
+        btnScrollBottom.setOnClickListener(v -> {
+            haptic(v);
+            userScrolledUp = false;
+            scrollToBottomSmooth();
+            btnScrollBottom.setVisibility(View.GONE);
+        });
+
+        // Track user scroll position precisely so auto-scroll never fights their thumb.
+        chatScroll.setOnScrollChangeListener((v, scrollX, scrollY, oldScrollX, oldScrollY) -> {
+            int max = getMaxScroll();
+            int distFromBottom = max - scrollY;
+            if (distFromBottom > dp(72)) {
+                userScrolledUp = true;
+                if (messagesContainer.getVisibility() == View.VISIBLE && btnScrollBottom.getVisibility() != View.VISIBLE) {
+                    btnScrollBottom.setAlpha(0f);
+                    btnScrollBottom.setVisibility(View.VISIBLE);
+                    btnScrollBottom.animate().alpha(1f).setDuration(160).start();
+                }
+            } else {
+                userScrolledUp = false;
+                if (btnScrollBottom.getVisibility() == View.VISIBLE) {
+                    btnScrollBottom.setVisibility(View.GONE);
+                }
+            }
+            positionScrollBottomFab();
+        });
+
         inputComposer.addTextChangedListener(new TextWatcher() {
             @Override public void beforeTextChanged(CharSequence s, int start, int count, int after) {}
             @Override public void onTextChanged(CharSequence s, int start, int before, int count) {}
             @Override public void afterTextChanged(Editable s) {
                 updateComposerButton();
+                composerOuter.post(ChatActivity.this::positionScrollBottomFab);
             }
         });
 
-        // Drawer events
-        drawerScrim.setOnClickListener(v -> closeDrawer());
-
         findViewById(R.id.btn_drawer_new_chat).setOnClickListener(v -> {
             haptic(v);
-            closeDrawer();
+            rootLayout.close();
             startNewChat();
         });
 
         findViewById(R.id.btn_drawer_settings).setOnClickListener(v -> {
             haptic(v);
-            closeDrawer();
+            rootLayout.close();
             openSettings();
         });
 
@@ -264,13 +405,23 @@ public class ChatActivity extends Activity {
         buildStarterChips();
     }
 
+    private void positionScrollBottomFab() {
+        if (composerOuter == null || btnScrollBottom == null) return;
+        ViewGroup.MarginLayoutParams lp = (ViewGroup.MarginLayoutParams) btnScrollBottom.getLayoutParams();
+        int desired = composerOuter.getHeight() + dp(12);
+        if (desired > dp(60) && lp.bottomMargin != desired) {
+            lp.bottomMargin = desired;
+            btnScrollBottom.setLayoutParams(lp);
+        }
+    }
+
     private void buildStarterChips() {
         starterChipsContainer.removeAllViews();
         String[][] starters = {
                 {"Explain clearly", "Explain how HTTPS encryption works in simple terms"},
                 {"Write code", "Write a clean Python function to debounce API calls"},
                 {"Brainstorm", "Give me 5 creative weekend app ideas for Android"},
-                {"Summarize", "What are the key habits of highly effective problem solvers?"}
+                {"Reason through", "Compare SQLite vs Room for an offline-first Android app"}
         };
 
         for (int i = 0; i < starters.length; i++) {
@@ -320,6 +471,8 @@ public class ChatActivity extends Activity {
         welcomeContainer.setVisibility(View.VISIBLE);
         messagesContainer.setVisibility(View.GONE);
         messagesContainer.removeAllViews();
+        btnScrollBottom.setVisibility(View.GONE);
+        userScrolledUp = false;
 
         int hour = Calendar.getInstance().get(Calendar.HOUR_OF_DAY);
         welcomeGreeting.setText(ChatHelpers.greeting(hour));
@@ -330,9 +483,7 @@ public class ChatActivity extends Activity {
     }
 
     private void startNewChat() {
-        if (isStreaming) {
-            stopStreaming();
-        }
+        if (isStreaming) stopStreaming();
         currentConvId = null;
         currentMessages.clear();
         currentModelId = keyStore.getDefaultModel();
@@ -343,9 +494,7 @@ public class ChatActivity extends Activity {
     }
 
     private void loadConversation(String convId, boolean scrollBottom) {
-        if (isStreaming) {
-            stopStreaming();
-        }
+        if (isStreaming) stopStreaming();
         Models.Conversation conv = db.getConversation(convId);
         if (conv == null) {
             startNewChat();
@@ -375,8 +524,10 @@ public class ChatActivity extends Activity {
                 addAssistantMessageView(msg, isLast);
             }
         }
+        userScrolledUp = false;
+        btnScrollBottom.setVisibility(View.GONE);
         if (scrollBottom) {
-            scrollToBottom(true);
+            chatScroll.post(this::scrollToBottomInstant);
         }
         refreshDrawerHistory(drawerSearch.getText().toString());
     }
@@ -410,9 +561,7 @@ public class ChatActivity extends Activity {
         currentMessages.add(userMsg);
         addUserMessageView(userMsg);
 
-        // Hide regenerate button on previous assistant messages
         hidePreviousRegenerateButtons();
-
         startAssistantGeneration();
     }
 
@@ -421,151 +570,242 @@ public class ChatActivity extends Activity {
         final String modelId = currentModelId;
         final String apiKey = keyStore.getApiKey();
         final String sysPrompt = keyStore.getSystemPrompt();
+        final String effort = keyStore.getReasoningEffort();
 
-        // Snapshot conversation history (excluding empty/error messages)
         List<Models.Message> requestHistory = new ArrayList<>(currentMessages);
 
         final Models.Message assistantMsg = db.addMessage(
-                convId, Models.Message.ROLE_ASSISTANT, "", modelId, Models.Message.STATUS_STREAMING);
+                convId, Models.Message.ROLE_ASSISTANT, "", "", 0L, modelId, Models.Message.STATUS_STREAMING);
         currentMessages.add(assistantMsg);
 
         AssistantViews views = addAssistantMessageView(assistantMsg, true);
-        streamingMessageId = assistantMsg.id;
-        streamingContentBox = views.contentBox;
-        streamingTypingRow = views.typingRow;
-        streamingActionsRow = views.actionsRow;
-        streamingStatusText = views.statusText;
-        streamingBuffer.setLength(0);
+        streamingMsgObj = assistantMsg;
+        streamingViews = views;
+        rawContentBuffer.setLength(0);
+        rawReasoningBuffer.setLength(0);
+        displayedContentLen = 0;
+        displayedReasoningLen = 0;
+        streamFinishedPending = false;
+        pendingFinishStatus = null;
+        pendingFinishNote = null;
+        pendingReasoningMs = 0L;
+        liveReasoningStartMs = 0L;
+        reasoningCollapsedOnContent = false;
 
-        streamingTypingRow.setVisibility(View.VISIBLE);
-        streamingActionsRow.setVisibility(View.GONE);
-        streamingStatusText.setVisibility(View.GONE);
-        startTypingAnimation(streamingTypingRow);
+        views.typingRow.setVisibility(View.VISIBLE);
+        views.actionsRow.setVisibility(View.GONE);
+        views.statusText.setVisibility(View.GONE);
+        startTypingAnimation(views.typingRow);
 
+        userScrolledUp = false;
+        btnScrollBottom.setVisibility(View.GONE);
         isStreaming = true;
         updateComposerButton();
-        scrollToBottom(true);
+        chatScroll.post(this::scrollToBottomSmooth);
 
         activeStream = OpenRouterClient.streamChat(
-                apiKey, modelId, sysPrompt, requestHistory,
+                apiKey, modelId, sysPrompt, effort, requestHistory,
                 new OpenRouterClient.StreamListener() {
+                    @Override
+                    public void onReasoningDelta(final String chunk) {
+                        mainHandler.post(() -> {
+                            if (streamingMsgObj == null || !assistantMsg.id.equals(streamingMsgObj.id)) return;
+                            if (liveReasoningStartMs == 0L) {
+                                liveReasoningStartMs = System.currentTimeMillis();
+                                stopTypingAnimation();
+                                streamingViews.typingRow.setVisibility(View.GONE);
+                                streamingViews.reasoningCard.setVisibility(View.VISIBLE);
+                                // Auto-expand gently while actively thinking so user sees live reasoning.
+                                setReasoningExpanded(streamingViews, true, false);
+                                startThinkingTimer(streamingViews);
+                            }
+                            rawReasoningBuffer.append(chunk);
+                            scheduleNextFrame();
+                        });
+                    }
+
                     @Override
                     public void onDelta(final String chunk) {
                         mainHandler.post(() -> {
-                            if (!assistantMsg.id.equals(streamingMessageId)) return;
-                            if (streamingTypingRow != null && streamingTypingRow.getVisibility() == View.VISIBLE) {
-                                stopTypingAnimation();
-                                streamingTypingRow.setVisibility(View.GONE);
-                            }
-                            streamingBuffer.append(chunk);
-                            assistantMsg.content = streamingBuffer.toString();
-                            scheduleStreamRender();
+                            if (streamingMsgObj == null || !assistantMsg.id.equals(streamingMsgObj.id)) return;
+                            rawContentBuffer.append(chunk);
+                            scheduleNextFrame();
                         });
                     }
 
                     @Override
-                    public void onComplete(final String fullText) {
+                    public void onComplete(final String fullText, final String fullReasoning, final long reasoningMs) {
                         mainHandler.post(() -> {
-                            if (!assistantMsg.id.equals(streamingMessageId)) return;
-                            finishStream(assistantMsg, fullText, Models.Message.STATUS_OK, null);
+                            if (streamingMsgObj == null || !assistantMsg.id.equals(streamingMsgObj.id)) return;
+                            queueStreamFinish(fullText, fullReasoning, reasoningMs, Models.Message.STATUS_OK, null);
                         });
                     }
 
                     @Override
-                    public void onStopped(final String partialText) {
+                    public void onStopped(final String partialText, final String partialReasoning, final long reasoningMs) {
                         mainHandler.post(() -> {
-                            if (!assistantMsg.id.equals(streamingMessageId)) return;
-                            finishStream(assistantMsg, partialText, Models.Message.STATUS_STOPPED, "Stopped");
+                            if (streamingMsgObj == null || !assistantMsg.id.equals(streamingMsgObj.id)) return;
+                            queueStreamFinish(partialText, partialReasoning, reasoningMs, Models.Message.STATUS_STOPPED, "Stopped");
                         });
                     }
 
                     @Override
-                    public void onError(final String message, final String partialText) {
+                    public void onError(final String message, final String partialText, final String partialReasoning, final long reasoningMs) {
                         mainHandler.post(() -> {
-                            if (!assistantMsg.id.equals(streamingMessageId)) return;
-                            String status = (partialText != null && !partialText.isEmpty())
-                                    ? Models.Message.STATUS_STOPPED
-                                    : Models.Message.STATUS_ERROR;
-                            String body = (partialText != null && !partialText.isEmpty()) ? partialText : message;
-                            finishStream(assistantMsg, body, status, message);
+                            if (streamingMsgObj == null || !assistantMsg.id.equals(streamingMsgObj.id)) return;
+                            boolean hasPartial = (partialText != null && !partialText.isEmpty());
+                            String status = hasPartial ? Models.Message.STATUS_STOPPED : Models.Message.STATUS_ERROR;
+                            String body = hasPartial ? partialText : message;
+                            // Flush immediately on error/stop.
+                            rawContentBuffer.setLength(0);
+                            rawContentBuffer.append(body);
+                            displayedContentLen = rawContentBuffer.length();
+                            rawReasoningBuffer.setLength(0);
+                            if (partialReasoning != null) rawReasoningBuffer.append(partialReasoning);
+                            displayedReasoningLen = rawReasoningBuffer.length();
+                            pendingReasoningMs = reasoningMs;
+                            pendingFinishStatus = status;
+                            pendingFinishNote = message;
+                            finalizeStreamUI();
                         });
                     }
                 }
         );
     }
 
-    private void scheduleStreamRender() {
-        if (streamRenderScheduled) return;
-        streamRenderScheduled = true;
-        mainHandler.postDelayed(() -> {
-            streamRenderScheduled = false;
-            if (!isStreaming || streamingContentBox == null) return;
-            boolean nearBottom = isNearBottom();
-            MarkdownViewBuilder.renderInto(this, streamingContentBox, streamingBuffer.toString(), false);
-            if (nearBottom) {
-                scrollToBottom(false);
-            }
-        }, STREAM_RENDER_INTERVAL_MS);
+    private void queueStreamFinish(String fullText, String fullReasoning, long reasoningMs, String status, String note) {
+        // Ensure buffers hold exact final text.
+        if (fullText != null && fullText.length() > rawContentBuffer.length()) {
+            rawContentBuffer.setLength(0);
+            rawContentBuffer.append(fullText);
+        }
+        if (fullReasoning != null && fullReasoning.length() > rawReasoningBuffer.length()) {
+            rawReasoningBuffer.setLength(0);
+            rawReasoningBuffer.append(fullReasoning);
+        }
+        pendingReasoningMs = reasoningMs;
+        pendingFinishStatus = status;
+        pendingFinishNote = note;
+        streamFinishedPending = true;
+
+        // If user pressed Stop or backlog is tiny, finalize cleanly without hanging.
+        if (Models.Message.STATUS_STOPPED.equals(status)
+                || (rawContentBuffer.length() - displayedContentLen <= 8
+                && rawReasoningBuffer.length() - displayedReasoningLen <= 8)) {
+            finalizeStreamUI();
+        } else {
+            scheduleNextFrame();
+        }
     }
 
-    private void finishStream(Models.Message assistantMsg, String finalText, String status, String note) {
+    private void finalizeStreamUI() {
+        if (streamingMsgObj == null || streamingViews == null) return;
         stopTypingAnimation();
-        boolean nearBottom = isNearBottom();
-
-        assistantMsg.content = finalText == null ? "" : finalText;
-        assistantMsg.status = status;
-        db.updateMessage(assistantMsg.id, assistantMsg.content, status);
-
-        if (streamingTypingRow != null) streamingTypingRow.setVisibility(View.GONE);
-
-        if (streamingContentBox != null) {
-            if (Models.Message.STATUS_ERROR.equals(status)) {
-                streamingContentBox.removeAllViews();
-                TextView errTv = new TextView(this);
-                errTv.setText(assistantMsg.content);
-                errTv.setTextColor(getColor(R.color.status_error));
-                errTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14.5f);
-                errTv.setLineSpacing(0f, 1.4f);
-                errTv.setBackgroundResource(R.drawable.bg_error_card);
-                errTv.setPadding(dp(14), dp(10), dp(14), dp(10));
-                errTv.setTextIsSelectable(true);
-                streamingContentBox.addView(errTv);
-            } else {
-                MarkdownViewBuilder.renderInto(this, streamingContentBox, assistantMsg.content, true);
-            }
+        stopThinkingTimer();
+        if (frameCallbackActive) {
+            choreographer.removeFrameCallback(streamFrameCallback);
+            frameCallbackActive = false;
         }
 
-        if (streamingStatusText != null) {
-            if (note != null && !note.isEmpty() && !Models.Message.STATUS_ERROR.equals(status)) {
-                streamingStatusText.setText(note);
-                streamingStatusText.setTextColor(getColor(
-                        Models.Message.STATUS_STOPPED.equals(status) && !"Stopped".equals(note)
-                                ? R.color.status_error : R.color.text_muted));
-                streamingStatusText.setVisibility(View.VISIBLE);
-            } else {
-                streamingStatusText.setVisibility(View.GONE);
-            }
+        final Models.Message msg = streamingMsgObj;
+        final AssistantViews views = streamingViews;
+        final String finalContent = rawContentBuffer.toString();
+        final String finalReasoning = rawReasoningBuffer.toString();
+        final String status = pendingFinishStatus != null ? pendingFinishStatus : Models.Message.STATUS_OK;
+        final String note = pendingFinishNote;
+        final long rMs = pendingReasoningMs;
+
+        msg.content = finalContent;
+        msg.reasoning = finalReasoning;
+        msg.reasoningMs = rMs;
+        msg.status = status;
+        db.updateMessage(msg.id, finalContent, finalReasoning, rMs, status);
+
+        views.typingRow.setVisibility(View.GONE);
+
+        // Finalize reasoning card (collapsed cleanly as "Thought for Xs")
+        if (!finalReasoning.trim().isEmpty()) {
+            views.reasoningCard.setVisibility(View.VISIBLE);
+            views.reasoningText.setText(finalReasoning);
+            updateReasoningHeaderLabel(views, false, rMs);
+            setReasoningExpanded(views, false, true);
+        } else {
+            views.reasoningCard.setVisibility(View.GONE);
         }
 
-        if (streamingActionsRow != null) {
-            streamingActionsRow.setVisibility(View.VISIBLE);
+        // Finalize content box (selectable + clickable links)
+        if (Models.Message.STATUS_ERROR.equals(status)) {
+            renderErrorCard(views.contentBox, finalContent, true);
+        } else {
+            MarkdownViewBuilder.renderInto(this, views.contentBox, finalContent, true);
         }
+
+        if (note != null && !note.isEmpty() && !Models.Message.STATUS_ERROR.equals(status)) {
+            views.statusText.setText(note);
+            views.statusText.setTextColor(getColor(
+                    "Stopped".equals(note) ? R.color.text_muted : R.color.status_error));
+            views.statusText.setVisibility(View.VISIBLE);
+        } else {
+            views.statusText.setVisibility(View.GONE);
+        }
+
+        views.actionsRow.setVisibility(View.VISIBLE);
 
         isStreaming = false;
         activeStream = null;
-        streamingMessageId = null;
-        streamingContentBox = null;
-        streamingTypingRow = null;
-        streamingActionsRow = null;
-        streamingStatusText = null;
-        streamingBuffer.setLength(0);
-        streamRenderScheduled = false;
+        streamingMsgObj = null;
+        streamingViews = null;
+        rawContentBuffer.setLength(0);
+        rawReasoningBuffer.setLength(0);
+        displayedContentLen = 0;
+        displayedReasoningLen = 0;
+        streamFinishedPending = false;
+        pendingFinishStatus = null;
+        pendingFinishNote = null;
+        pendingReasoningMs = 0L;
 
         updateComposerButton();
         refreshDrawerHistory(drawerSearch.getText().toString());
-        if (nearBottom) {
-            scrollToBottom(false);
+        if (!userScrolledUp) {
+            chatScroll.post(this::scrollToBottomInstant);
         }
+    }
+
+    private void renderErrorCard(LinearLayout contentBox, String message, boolean showRetry) {
+        contentBox.removeAllViews();
+        contentBox.setTag(null);
+
+        LinearLayout card = new LinearLayout(this);
+        card.setOrientation(LinearLayout.VERTICAL);
+        card.setBackgroundResource(R.drawable.bg_error_card);
+        card.setPadding(dp(14), dp(12), dp(14), dp(12));
+
+        TextView errTv = new TextView(this);
+        errTv.setText(message);
+        errTv.setTextColor(getColor(R.color.status_error));
+        errTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f);
+        errTv.setLineSpacing(0f, 1.38f);
+        errTv.setTextIsSelectable(true);
+        card.addView(errTv);
+
+        if (showRetry) {
+            TextView retry = new TextView(this);
+            retry.setText("Retry");
+            retry.setTextColor(getColor(R.color.text_primary));
+            retry.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f);
+            retry.setTypeface(null, Typeface.BOLD);
+            retry.setBackgroundResource(R.drawable.bg_btn_secondary);
+            retry.setPadding(dp(14), dp(6), dp(14), dp(6));
+            retry.setOnClickListener(v -> {
+                haptic(v);
+                regenerateLastResponse();
+            });
+            LinearLayout.LayoutParams rlp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            rlp.topMargin = dp(10);
+            card.addView(retry, rlp);
+        }
+        contentBox.addView(card);
     }
 
     private void stopStreaming() {
@@ -621,8 +861,21 @@ public class ChatActivity extends Activity {
         bubble.setMaxWidth(maxWidth);
         bubble.setTextIsSelectable(true);
         bubble.setOnLongClickListener(v -> {
-            copyText(msg.content, "Message copied");
             haptic(v);
+            String[] opts = {"Copy message", "Edit & put in composer"};
+            new AlertDialog.Builder(this, android.R.style.Theme_Material_Dialog_Alert)
+                    .setItems(opts, (d, which) -> {
+                        if (which == 0) {
+                            copyText(msg.content, "Message copied");
+                        } else {
+                            inputComposer.setText(msg.content);
+                            inputComposer.setSelection(msg.content.length());
+                            inputComposer.requestFocus();
+                            InputMethodManager imm = (InputMethodManager) getSystemService(Context.INPUT_METHOD_SERVICE);
+                            if (imm != null) imm.showSoftInput(inputComposer, InputMethodManager.SHOW_IMPLICIT);
+                        }
+                    })
+                    .show();
             return true;
         });
 
@@ -632,12 +885,23 @@ public class ChatActivity extends Activity {
     }
 
     private static final class AssistantViews {
+        final LinearLayout reasoningCard;
+        final TextView reasoningLabel;
+        final ImageView reasoningChevron;
+        final TextView reasoningText;
+        final boolean[] reasoningExpanded = {false};
         final LinearLayout contentBox;
         final View typingRow;
         final View actionsRow;
         final TextView statusText;
 
-        AssistantViews(LinearLayout contentBox, View typingRow, View actionsRow, TextView statusText) {
+        AssistantViews(LinearLayout reasoningCard, TextView reasoningLabel, ImageView reasoningChevron,
+                       TextView reasoningText, LinearLayout contentBox, View typingRow,
+                       View actionsRow, TextView statusText) {
+            this.reasoningCard = reasoningCard;
+            this.reasoningLabel = reasoningLabel;
+            this.reasoningChevron = reasoningChevron;
+            this.reasoningText = reasoningText;
             this.contentBox = contentBox;
             this.typingRow = typingRow;
             this.actionsRow = actionsRow;
@@ -652,7 +916,7 @@ public class ChatActivity extends Activity {
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         wrapLp.topMargin = dp(20);
 
-        // Subtle header: terracotta spark + short model name
+        // Header: terracotta spark + short model name
         LinearLayout header = new LinearLayout(this);
         header.setOrientation(LinearLayout.HORIZONTAL);
         header.setGravity(Gravity.CENTER_VERTICAL);
@@ -672,43 +936,103 @@ public class ChatActivity extends Activity {
         header.addView(modelLabel, mlLp);
         wrap.addView(header);
 
+        // Collapsible Reasoning Card (Claude-style "Thought for Xs")
+        LinearLayout reasoningCard = new LinearLayout(this);
+        reasoningCard.setOrientation(LinearLayout.VERTICAL);
+        reasoningCard.setBackgroundResource(R.drawable.bg_thinking_card);
+        LinearLayout.LayoutParams rcLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        rcLp.topMargin = dp(8);
+
+        LinearLayout rHeader = new LinearLayout(this);
+        rHeader.setOrientation(LinearLayout.HORIZONTAL);
+        rHeader.setGravity(Gravity.CENTER_VERTICAL);
+        rHeader.setBackgroundResource(R.drawable.bg_icon_btn);
+        rHeader.setPadding(dp(12), dp(9), dp(10), dp(9));
+
+        ImageView rIcon = new ImageView(this);
+        rIcon.setImageResource(R.drawable.ic_think);
+        rHeader.addView(rIcon, new LinearLayout.LayoutParams(dp(15), dp(15)));
+
+        TextView rLabel = new TextView(this);
+        rLabel.setText("Thought process");
+        rLabel.setTextColor(getColor(R.color.text_secondary));
+        rLabel.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f);
+        rLabel.setTypeface(null, Typeface.BOLD);
+        LinearLayout.LayoutParams rlLp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+        rlLp.leftMargin = dp(7);
+        rHeader.addView(rLabel, rlLp);
+
+        ImageView rChevron = new ImageView(this);
+        rChevron.setImageResource(R.drawable.ic_chevron_right);
+        rHeader.addView(rChevron, new LinearLayout.LayoutParams(dp(16), dp(16)));
+        reasoningCard.addView(rHeader);
+
+        TextView rText = new TextView(this);
+        rText.setTextColor(getColor(R.color.text_secondary));
+        rText.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f);
+        rText.setLineSpacing(0f, 1.42f);
+        rText.setPadding(dp(12), dp(0), dp(12), dp(11));
+        rText.setTextIsSelectable(true);
+        rText.setVisibility(View.GONE);
+        reasoningCard.addView(rText);
+
         // Typing dots placeholder
         LinearLayout typingRow = buildTypingIndicator();
         LinearLayout.LayoutParams typingLp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         typingLp.topMargin = dp(10);
         typingRow.setVisibility(View.GONE);
-        wrap.addView(typingRow, typingLp);
 
-        // Content container (full editorial width, Claude style)
+        // Content container (incremental streaming!)
         LinearLayout contentBox = new LinearLayout(this);
         contentBox.setOrientation(LinearLayout.VERTICAL);
         LinearLayout.LayoutParams contentLp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         contentLp.topMargin = dp(8);
 
-        if (Models.Message.STATUS_ERROR.equals(msg.status)) {
-            TextView errTv = new TextView(this);
-            errTv.setText(msg.content);
-            errTv.setTextColor(getColor(R.color.status_error));
-            errTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14.5f);
-            errTv.setLineSpacing(0f, 1.4f);
-            errTv.setBackgroundResource(R.drawable.bg_error_card);
-            errTv.setPadding(dp(14), dp(10), dp(14), dp(10));
-            errTv.setTextIsSelectable(true);
-            contentBox.addView(errTv);
-        } else if (msg.content != null && !msg.content.isEmpty()) {
-            MarkdownViewBuilder.renderInto(this, contentBox, msg.content, true);
-        }
-        wrap.addView(contentBox, contentLp);
-
-        // Optional status note (e.g., "Stopped")
         TextView statusText = new TextView(this);
         statusText.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f);
         statusText.setTextColor(getColor(R.color.text_muted));
         LinearLayout.LayoutParams stLp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         stLp.topMargin = dp(6);
+
+        // Action bar
+        LinearLayout actionsRow = new LinearLayout(this);
+        actionsRow.setOrientation(LinearLayout.HORIZONTAL);
+        actionsRow.setGravity(Gravity.CENTER_VERTICAL);
+        LinearLayout.LayoutParams actLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        actLp.topMargin = dp(8);
+
+        final AssistantViews views = new AssistantViews(
+                reasoningCard, rLabel, rChevron, rText, contentBox, typingRow, actionsRow, statusText);
+
+        rHeader.setOnClickListener(v -> {
+            haptic(v);
+            setReasoningExpanded(views, !views.reasoningExpanded[0], true);
+        });
+
+        if (msg.hasReasoning()) {
+            reasoningCard.setVisibility(View.VISIBLE);
+            rText.setText(msg.reasoning);
+            updateReasoningHeaderLabel(views, false, msg.reasoningMs);
+            setReasoningExpanded(views, false, false);
+        } else {
+            reasoningCard.setVisibility(View.GONE);
+        }
+
+        wrap.addView(reasoningCard, rcLp);
+        wrap.addView(typingRow, typingLp);
+
+        if (Models.Message.STATUS_ERROR.equals(msg.status)) {
+            renderErrorCard(contentBox, msg.content, showRegenerate);
+        } else if (msg.content != null && !msg.content.isEmpty()) {
+            MarkdownViewBuilder.renderInto(this, contentBox, msg.content, true);
+        }
+        wrap.addView(contentBox, contentLp);
+
         if (Models.Message.STATUS_STOPPED.equals(msg.status)) {
             statusText.setText("Stopped");
             statusText.setVisibility(View.VISIBLE);
@@ -716,14 +1040,6 @@ public class ChatActivity extends Activity {
             statusText.setVisibility(View.GONE);
         }
         wrap.addView(statusText, stLp);
-
-        // Subtle action bar: Copy + Regenerate
-        LinearLayout actionsRow = new LinearLayout(this);
-        actionsRow.setOrientation(LinearLayout.HORIZONTAL);
-        actionsRow.setGravity(Gravity.CENTER_VERTICAL);
-        LinearLayout.LayoutParams actLp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        actLp.topMargin = dp(8);
 
         ImageButton btnCopy = new ImageButton(this);
         btnCopy.setImageResource(R.drawable.ic_copy);
@@ -759,8 +1075,50 @@ public class ChatActivity extends Activity {
 
         wrap.addView(actionsRow, actLp);
         messagesContainer.addView(wrap, wrapLp);
+        return views;
+    }
 
-        return new AssistantViews(contentBox, typingRow, actionsRow, statusText);
+    private void setReasoningExpanded(AssistantViews views, boolean expand, boolean animate) {
+        views.reasoningExpanded[0] = expand;
+        views.reasoningText.setVisibility(expand ? View.VISIBLE : View.GONE);
+        if (animate) {
+            views.reasoningChevron.animate().rotation(expand ? 90f : 0f).setDuration(180).start();
+        } else {
+            views.reasoningChevron.setRotation(expand ? 90f : 0f);
+        }
+    }
+
+    private void updateReasoningHeaderLabel(AssistantViews views, boolean active, long elapsedMs) {
+        String dur = ChatHelpers.formatDurationMs(elapsedMs);
+        if (active) {
+            views.reasoningLabel.setText(dur.isEmpty() ? "Thinking…" : "Thinking… " + dur);
+            views.reasoningLabel.setTextColor(getColor(R.color.accent));
+        } else {
+            views.reasoningLabel.setText(dur.isEmpty() ? "Thought process" : "Thought for " + dur);
+            views.reasoningLabel.setTextColor(getColor(R.color.text_secondary));
+        }
+    }
+
+    private void startThinkingTimer(final AssistantViews views) {
+        stopThinkingTimer();
+        thinkingTimer = new Runnable() {
+            @Override
+            public void run() {
+                if (!isStreaming || views != streamingViews || reasoningCollapsedOnContent) return;
+                long elapsed = liveReasoningStartMs > 0
+                        ? Math.max(0L, System.currentTimeMillis() - liveReasoningStartMs) : 0L;
+                updateReasoningHeaderLabel(views, true, elapsed);
+                mainHandler.postDelayed(this, 250);
+            }
+        };
+        mainHandler.post(thinkingTimer);
+    }
+
+    private void stopThinkingTimer() {
+        if (thinkingTimer != null) {
+            mainHandler.removeCallbacks(thinkingTimer);
+            thinkingTimer = null;
+        }
     }
 
     private LinearLayout buildTypingIndicator() {
@@ -792,7 +1150,7 @@ public class ChatActivity extends Activity {
                     dot.animate().alpha(target).setDuration(240).start();
                 }
                 step[0]++;
-                mainHandler.postDelayed(this, 280);
+                mainHandler.postDelayed(this, 260);
             }
         };
         mainHandler.post(typingAnimator);
@@ -805,25 +1163,80 @@ public class ChatActivity extends Activity {
         }
     }
 
-    private boolean isNearBottom() {
-        if (chatScroll.getChildCount() == 0) return true;
+    private int getMaxScroll() {
+        if (chatScroll.getChildCount() == 0) return 0;
         View content = chatScroll.getChildAt(0);
-        int diff = content.getBottom() - (chatScroll.getHeight() + chatScroll.getScrollY());
-        return diff <= dp(140);
+        return Math.max(0, content.getHeight() - chatScroll.getHeight());
     }
 
-    private void scrollToBottom(final boolean smooth) {
+    private void scrollToBottomInstant() {
+        int max = getMaxScroll();
+        if (chatScroll.getScrollY() < max) {
+            chatScroll.scrollTo(0, max);
+        }
+    }
+
+    private void scrollToBottomSmooth() {
         chatScroll.post(() -> {
-            if (smooth) {
-                chatScroll.smoothScrollTo(0, chatScroll.getChildAt(0).getBottom());
-            } else {
-                chatScroll.fullScroll(View.FOCUS_DOWN);
-            }
+            int max = getMaxScroll();
+            if (max > 0) chatScroll.smoothScrollTo(0, max);
         });
     }
 
     private void updateModelChip() {
         modelChipText.setText(ChatHelpers.shortModelName(currentModelId));
+    }
+
+    private void updateThinkChip() {
+        String effort = keyStore.getReasoningEffort();
+        boolean active = !SecureKeyStore.REASONING_OFF.equals(effort);
+        btnThinkToggle.setBackgroundResource(active ? R.drawable.bg_think_chip_active : R.drawable.bg_chip);
+        ivThinkIcon.setAlpha(active ? 1.0f : 0.50f);
+        if (!active) {
+            tvThinkLabel.setText("Think");
+            tvThinkLabel.setTextColor(getColor(R.color.text_muted));
+        } else if (SecureKeyStore.REASONING_LOW.equals(effort)) {
+            tvThinkLabel.setText("Think · Low");
+            tvThinkLabel.setTextColor(getColor(R.color.accent));
+        } else if (SecureKeyStore.REASONING_MEDIUM.equals(effort)) {
+            tvThinkLabel.setText("Think · Med");
+            tvThinkLabel.setTextColor(getColor(R.color.accent));
+        } else {
+            tvThinkLabel.setText("Think · High");
+            tvThinkLabel.setTextColor(getColor(R.color.accent));
+        }
+    }
+
+    private void showReasoningEffortDialog() {
+        final String[] keys = {
+                SecureKeyStore.REASONING_OFF,
+                SecureKeyStore.REASONING_LOW,
+                SecureKeyStore.REASONING_MEDIUM,
+                SecureKeyStore.REASONING_HIGH
+        };
+        final String[] labels = {
+                "Off — Use model default (faster, fewer tokens)",
+                "Low — Brief thinking for quick checks",
+                "Medium — Balanced reasoning (recommended)",
+                "High — Deep thinking for complex tasks"
+        };
+        String current = keyStore.getReasoningEffort();
+        int checked = 0;
+        for (int i = 0; i < keys.length; i++) {
+            if (keys[i].equals(current)) {
+                checked = i;
+                break;
+            }
+        }
+        new AlertDialog.Builder(this, android.R.style.Theme_Material_Dialog_Alert)
+                .setTitle("Reasoning mode")
+                .setSingleChoiceItems(labels, checked, (dialog, which) -> {
+                    keyStore.setReasoningEffort(keys[which]);
+                    updateThinkChip();
+                    dialog.dismiss();
+                })
+                .setNegativeButton("Close", null)
+                .show();
     }
 
     private void updateComposerButton() {
@@ -848,39 +1261,7 @@ public class ChatActivity extends Activity {
         offlineKeyHint.setVisibility(hasKey ? View.GONE : View.VISIBLE);
     }
 
-    // --- Slide-out History Drawer ---
-
-    private void openDrawer() {
-        if (drawerOpen) return;
-        hideKeyboard();
-        refreshDrawerHistory(drawerSearch.getText().toString());
-        drawerOpen = true;
-        drawerOverlay.setVisibility(View.VISIBLE);
-        drawerScrim.setAlpha(0f);
-        drawerScrim.animate().alpha(1f).setDuration(200).start();
-        float width = drawerPanel.getWidth() > 0 ? drawerPanel.getWidth() : dp(300);
-        drawerPanel.setTranslationX(-width);
-        drawerPanel.animate()
-                .translationX(0f)
-                .setDuration(230)
-                .setInterpolator(new DecelerateInterpolator())
-                .start();
-    }
-
-    private void closeDrawer() {
-        if (!drawerOpen) return;
-        hideKeyboard();
-        drawerOpen = false;
-        drawerScrim.animate().alpha(0f).setDuration(180).start();
-        float width = drawerPanel.getWidth() > 0 ? drawerPanel.getWidth() : dp(300);
-        drawerPanel.animate()
-                .translationX(-width)
-                .setDuration(200)
-                .withEndAction(() -> {
-                    if (!drawerOpen) drawerOverlay.setVisibility(View.GONE);
-                })
-                .start();
-    }
+    // --- History Drawer Content ---
 
     private void refreshDrawerHistory(String query) {
         drawerHistoryList.removeAllViews();
@@ -927,7 +1308,7 @@ public class ChatActivity extends Activity {
                 row.setOrientation(LinearLayout.HORIZONTAL);
                 row.setGravity(Gravity.CENTER_VERTICAL);
                 row.setBackgroundResource(active ? R.drawable.bg_drawer_item_active : R.drawable.bg_drawer_item);
-                row.setPadding(dp(12), dp(10), dp(6), dp(10));
+                row.setPadding(dp(12), dp(10), dp(4), dp(10));
 
                 TextView titleTv = new TextView(this);
                 titleTv.setText(conv.title);
@@ -936,6 +1317,16 @@ public class ChatActivity extends Activity {
                 titleTv.setMaxLines(1);
                 titleTv.setEllipsize(TextUtils.TruncateAt.END);
                 row.addView(titleTv, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+                String rel = ChatHelpers.relativeTime(conv.updatedAt, now);
+                if (!rel.isEmpty()) {
+                    TextView timeTv = new TextView(this);
+                    timeTv.setText(rel);
+                    timeTv.setTextColor(getColor(R.color.text_muted));
+                    timeTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f);
+                    timeTv.setPadding(dp(6), 0, dp(2), 0);
+                    row.addView(timeTv);
+                }
 
                 ImageButton moreBtn = new ImageButton(this);
                 moreBtn.setImageResource(R.drawable.ic_more);
@@ -948,7 +1339,7 @@ public class ChatActivity extends Activity {
 
                 row.setOnClickListener(v -> {
                     haptic(v);
-                    closeDrawer();
+                    rootLayout.close();
                     loadConversation(conv.id, true);
                 });
                 row.setOnLongClickListener(v -> {
@@ -970,11 +1361,8 @@ public class ChatActivity extends Activity {
         new AlertDialog.Builder(this, android.R.style.Theme_Material_Dialog_Alert)
                 .setTitle(conv.title)
                 .setItems(opts, (d, which) -> {
-                    if (which == 0) {
-                        showRenameDialog(conv);
-                    } else {
-                        confirmDeleteConversation(conv);
-                    }
+                    if (which == 0) showRenameDialog(conv);
+                    else confirmDeleteConversation(conv);
                 })
                 .show();
     }
@@ -1013,11 +1401,8 @@ public class ChatActivity extends Activity {
                 .setMessage("This removes \"" + conv.title + "\" permanently from this device.")
                 .setPositiveButton("Delete", (d, w) -> {
                     db.deleteConversation(conv.id);
-                    if (conv.id.equals(currentConvId)) {
-                        startNewChat();
-                    } else {
-                        refreshDrawerHistory(drawerSearch.getText().toString());
-                    }
+                    if (conv.id.equals(currentConvId)) startNewChat();
+                    else refreshDrawerHistory(drawerSearch.getText().toString());
                 })
                 .setNegativeButton("Cancel", null)
                 .show();
@@ -1027,13 +1412,12 @@ public class ChatActivity extends Activity {
 
     private void showModelPickerDialog() {
         final List<Models.ModelInfo> allModels = new ArrayList<>(keyStore.getCachedModels());
-        final boolean[] freeOnly = {false};
+        final boolean[] freeOnly = {keyStore.isModelsFreeOnly()};
 
         LinearLayout root = new LinearLayout(this);
         root.setOrientation(LinearLayout.VERTICAL);
         root.setPadding(dp(18), dp(10), dp(18), dp(6));
 
-        // Search input
         final EditText search = new EditText(this);
         search.setHint("Search models or enter custom ID…");
         search.setTextColor(getColor(R.color.text_primary));
@@ -1044,7 +1428,6 @@ public class ChatActivity extends Activity {
         search.setPadding(dp(12), dp(10), dp(12), dp(10));
         root.addView(search);
 
-        // Filter row: Free only toggle + Refresh from OpenRouter
         LinearLayout bar = new LinearLayout(this);
         bar.setOrientation(LinearLayout.HORIZONTAL);
         bar.setGravity(Gravity.CENTER_VERTICAL);
@@ -1056,8 +1439,8 @@ public class ChatActivity extends Activity {
         final TextView freeChip = new TextView(this);
         freeChip.setText("Free only");
         freeChip.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f);
-        freeChip.setTextColor(getColor(R.color.text_secondary));
-        freeChip.setBackgroundResource(R.drawable.bg_chip);
+        freeChip.setTextColor(getColor(freeOnly[0] ? R.color.status_ok : R.color.text_secondary));
+        freeChip.setBackgroundResource(freeOnly[0] ? R.drawable.bg_drawer_item_active : R.drawable.bg_chip);
         freeChip.setPadding(dp(12), dp(6), dp(12), dp(6));
         bar.addView(freeChip);
 
@@ -1075,12 +1458,10 @@ public class ChatActivity extends Activity {
 
         ScrollView scroll = new ScrollView(this);
         int maxH = Math.round(getResources().getDisplayMetrics().heightPixels * 0.45f);
-        LinearLayout.LayoutParams scrollLp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, maxH);
         final LinearLayout listContainer = new LinearLayout(this);
         listContainer.setOrientation(LinearLayout.VERTICAL);
         scroll.addView(listContainer);
-        root.addView(scroll, scrollLp);
+        root.addView(scroll, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, maxH));
 
         final AlertDialog dialog = new AlertDialog.Builder(this, android.R.style.Theme_Material_Dialog_Alert)
                 .setTitle("Choose model")
@@ -1131,6 +1512,13 @@ public class ChatActivity extends Activity {
                     badge.setPadding(dp(6), dp(2), dp(6), dp(2));
                     top.addView(badge);
                 }
+                if (selected) {
+                    ImageView chk = new ImageView(this);
+                    chk.setImageResource(R.drawable.ic_check);
+                    LinearLayout.LayoutParams cLp = new LinearLayout.LayoutParams(dp(15), dp(15));
+                    cLp.leftMargin = dp(4);
+                    top.addView(chk, cLp);
+                }
                 item.addView(top);
 
                 String meta = m.id;
@@ -1157,7 +1545,6 @@ public class ChatActivity extends Activity {
                 listContainer.addView(item, lp);
             }
 
-            // Allow choosing any custom model ID typed by the user.
             if (!q.isEmpty() && q.contains("/")) {
                 final String customId = search.getText().toString().trim();
                 TextView useCustom = new TextView(this);
@@ -1185,6 +1572,7 @@ public class ChatActivity extends Activity {
 
         freeChip.setOnClickListener(v -> {
             freeOnly[0] = !freeOnly[0];
+            keyStore.setModelsFreeOnly(freeOnly[0]);
             freeChip.setBackgroundResource(freeOnly[0] ? R.drawable.bg_drawer_item_active : R.drawable.bg_chip);
             freeChip.setTextColor(getColor(freeOnly[0] ? R.color.status_ok : R.color.text_secondary));
             renderModels.run();
@@ -1262,8 +1650,6 @@ public class ChatActivity extends Activity {
         return MarkdownViewBuilder.dp(this, v);
     }
 
-    // --- Safe Edge-to-Edge & Keyboard Inset Handling (learned from Calculator v1.0.1!) ---
-
     @SuppressWarnings("deprecation")
     private void configureSystemBars(final View root) {
         if (root == null) return;
@@ -1277,9 +1663,7 @@ public class ChatActivity extends Activity {
                     window.setNavigationBarColor(bg);
                 }
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                    if (Build.VERSION.SDK_INT < 35) {
-                        window.setDecorFitsSystemWindows(false);
-                    }
+                    if (Build.VERSION.SDK_INT < 35) window.setDecorFitsSystemWindows(false);
                     WindowInsetsController controller = root.getWindowInsetsController();
                     if (controller == null) controller = window.getInsetsController();
                     if (controller != null) {
@@ -1299,17 +1683,19 @@ public class ChatActivity extends Activity {
         root.setOnApplyWindowInsetsListener((v, insets) -> {
             if (insets == null) return null;
             try {
-                int left = 0, top = 0, right = 0, bottom = 0;
+                int left = 0, top = 0, right = 0, bottom = 0, imeBottom = 0;
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
                     Insets sys = insets.getInsets(WindowInsets.Type.systemBars()
                             | WindowInsets.Type.displayCutout()
                             | WindowInsets.Type.ime());
+                    Insets ime = insets.getInsets(WindowInsets.Type.ime());
                     if (sys != null) {
                         left = sys.left;
                         top = sys.top;
                         right = sys.right;
                         bottom = sys.bottom;
                     }
+                    if (ime != null) imeBottom = ime.bottom;
                 } else {
                     left = insets.getSystemWindowInsetLeft();
                     top = insets.getSystemWindowInsetTop();
@@ -1317,6 +1703,12 @@ public class ChatActivity extends Activity {
                     bottom = insets.getSystemWindowInsetBottom();
                 }
                 v.setPadding(left, top, right, bottom);
+
+                // Gently keep the latest message visible when the keyboard opens.
+                if (imeBottom > lastKeyboardInset && imeBottom > 0 && !userScrolledUp && chatScroll != null) {
+                    chatScroll.post(this::scrollToBottomInstant);
+                }
+                lastKeyboardInset = imeBottom;
             } catch (Throwable ignored) {
             }
             return insets;

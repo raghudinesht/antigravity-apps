@@ -149,4 +149,23 @@ public final class ChatHelpers {
         }
         return ctx + " ctx";
     }
+
+    public static String formatDurationMs(long ms) {
+        if (ms <= 0) return "";
+        if (ms < 1_000) return String.format(Locale.US, "%.1fs", ms / 1000.0);
+        long totalSec = Math.round(ms / 1000.0);
+        if (totalSec < 60) return totalSec + "s";
+        long min = totalSec / 60;
+        long sec = totalSec % 60;
+        return sec == 0 ? (min + "m") : (min + "m " + sec + "s");
+    }
+
+    public static String relativeTime(long timestampMs, long nowMs) {
+        long diff = Math.max(0L, nowMs - timestampMs);
+        if (diff < 60_000L) return "now";
+        if (diff < 3_600_000L) return (diff / 60_000L) + "m";
+        if (diff < 86_400_000L) return (diff / 3_600_000L) + "h";
+        if (diff < 7L * 86_400_000L) return (diff / 86_400_000L) + "d";
+        return "";
+    }
 }

@@ -36,16 +36,26 @@ public final class Models {
         public final String conversationId;
         public final String role;
         public String content;
+        public String reasoning;
+        public long reasoningMs;
         public final String modelId;
         public String status;
         public final long createdAt;
 
         public Message(String id, String conversationId, String role, String content,
                        String modelId, String status, long createdAt) {
+            this(id, conversationId, role, content, "", 0L, modelId, status, createdAt);
+        }
+
+        public Message(String id, String conversationId, String role, String content,
+                       String reasoning, long reasoningMs,
+                       String modelId, String status, long createdAt) {
             this.id = id;
             this.conversationId = conversationId;
             this.role = role;
-            this.content = content;
+            this.content = content == null ? "" : content;
+            this.reasoning = reasoning == null ? "" : reasoning;
+            this.reasoningMs = reasoningMs;
             this.modelId = modelId;
             this.status = status;
             this.createdAt = createdAt;
@@ -53,6 +63,10 @@ public final class Models {
 
         public boolean isUser() {
             return ROLE_USER.equals(role);
+        }
+
+        public boolean hasReasoning() {
+            return reasoning != null && !reasoning.trim().isEmpty();
         }
     }
 

@@ -29,10 +29,11 @@ public final class OpenRouterClient {
     private static final String APP_TITLE = "OpenChat";
 
     public interface StreamListener {
+        void onReasoningDelta(String chunk);
         void onDelta(String chunk);
-        void onComplete(String fullText);
-        void onStopped(String partialText);
-        void onError(String message, String partialText);
+        void onComplete(String fullText, String fullReasoning, long reasoningMs);
+        void onStopped(String partialText, String partialReasoning, long reasoningMs);
+        void onError(String message, String partialText, String partialReasoning, long reasoningMs);
     }
 
     public static final class StreamHandle {
@@ -72,24 +73,37 @@ public final class OpenRouterClient {
     private OpenRouterClient() {}
 
     /**
-     * Streams a chat completion response over Server-Sent Events on a background thread.
+     * Streams a chat completion response (with optional unified reasoning effort) over SSE.
      */
     public static StreamHandle streamChat(
             final String apiKey,
             final String modelId,
             final String systemPrompt,
+            final String reasoningEffort,
             final List<Models.Message> history,
             final StreamListener listener
     ) {
         final StreamHandle handle = new StreamHandle();
         new Thread(() -> {
             StringBuilder fullText = new StringBuilder();
+            StringBuilder fullReasoning = new StringBuilder();
+            long reasoningStartedAt = 0L;
+            long reasoningEndedAt = 0L;
             HttpURLConnection conn = null;
             BufferedReader reader = null;
             try {
                 JSONObject body = new JSONObject();
                 body.put("model", modelId);
                 body.put("stream", true);
+
+                // Attach OpenRouter unified reasoning parameter when user selects low/medium/high.
+                if (SecureKeyStore.REASONING_LOW.equals(reasoningEffort)
+                        || SecureKeyStore.REASONING_MEDIUM.equals(reasoningEffort)
+                        || SecureKeyStore.REASONING_HIGH.equals(reasoningEffort)) {
+                    JSONObject reasoningObj = new JSONObject();
+                    reasoningObj.put("effort", reasoningEffort);
+                    body.put("reasoning", reasoningObj);
+                }
 
                 JSONArray msgs = new JSONArray();
                 if (systemPrompt != null && !systemPrompt.trim().isEmpty()) {
@@ -116,7 +130,7 @@ public final class OpenRouterClient {
                 conn.setRequestMethod("POST");
                 conn.setDoOutput(true);
                 conn.setConnectTimeout(20_000);
-                conn.setReadTimeout(90_000);
+                conn.setReadTimeout(120_000);
                 conn.setRequestProperty("Authorization", "Bearer " + apiKey.trim());
                 conn.setRequestProperty("Content-Type", "application/json");
                 conn.setRequestProperty("Accept", "text/event-stream");
@@ -125,7 +139,7 @@ public final class OpenRouterClient {
                 conn.setFixedLengthStreamingMode(payloadBytes.length);
 
                 if (handle.isCancelled()) {
-                    listener.onStopped("");
+                    listener.onStopped("", "", 0L);
                     return;
                 }
 
@@ -137,7 +151,7 @@ public final class OpenRouterClient {
                 int code = conn.getResponseCode();
                 if (code < 200 || code >= 300) {
                     String errBody = readAll(conn.getErrorStream());
-                    listener.onError(SseParser.friendlyHttpError(code, errBody), fullText.toString());
+                    listener.onError(SseParser.friendlyHttpError(code, errBody), "", "", 0L);
                     return;
                 }
 
@@ -146,7 +160,8 @@ public final class OpenRouterClient {
                 String line;
                 while ((line = reader.readLine()) != null) {
                     if (handle.isCancelled()) {
-                        listener.onStopped(fullText.toString());
+                        long rMs = calcReasoningMs(reasoningStartedAt, reasoningEndedAt);
+                        listener.onStopped(fullText.toString(), fullReasoning.toString(), rMs);
                         return;
                     }
                     SseParser.Event event = SseParser.parseLine(line);
@@ -154,40 +169,56 @@ public final class OpenRouterClient {
                         break;
                     }
                     if (event.errorMessage != null) {
-                        listener.onError(event.errorMessage, fullText.toString());
+                        long rMs = calcReasoningMs(reasoningStartedAt, reasoningEndedAt);
+                        listener.onError(event.errorMessage, fullText.toString(), fullReasoning.toString(), rMs);
                         return;
                     }
-                    if (!event.ignore && event.deltaContent != null) {
-                        fullText.append(event.deltaContent);
-                        listener.onDelta(event.deltaContent);
+                    if (!event.ignore) {
+                        if (event.deltaReasoning != null && !event.deltaReasoning.isEmpty()) {
+                            if (reasoningStartedAt == 0L) {
+                                reasoningStartedAt = System.currentTimeMillis();
+                            }
+                            fullReasoning.append(event.deltaReasoning);
+                            listener.onReasoningDelta(event.deltaReasoning);
+                        }
+                        if (event.deltaContent != null && !event.deltaContent.isEmpty()) {
+                            if (reasoningStartedAt > 0L && reasoningEndedAt == 0L) {
+                                reasoningEndedAt = System.currentTimeMillis();
+                            }
+                            fullText.append(event.deltaContent);
+                            listener.onDelta(event.deltaContent);
+                        }
                     }
                 }
 
+                long rMs = calcReasoningMs(reasoningStartedAt, reasoningEndedAt);
                 if (handle.isCancelled()) {
-                    listener.onStopped(fullText.toString());
-                } else if (fullText.length() == 0) {
-                    listener.onError("No response received from model. Try again or pick another model.", "");
+                    listener.onStopped(fullText.toString(), fullReasoning.toString(), rMs);
+                } else if (fullText.length() == 0 && fullReasoning.length() == 0) {
+                    listener.onError("No response received from model. Try again or pick another model.", "", "", 0L);
                 } else {
-                    listener.onComplete(fullText.toString());
+                    listener.onComplete(fullText.toString(), fullReasoning.toString(), rMs);
                 }
             } catch (IOException e) {
+                long rMs = calcReasoningMs(reasoningStartedAt, reasoningEndedAt);
                 if (handle.isCancelled()) {
-                    listener.onStopped(fullText.toString());
+                    listener.onStopped(fullText.toString(), fullReasoning.toString(), rMs);
                 } else {
                     String msg = e.getMessage();
                     if (msg == null || msg.isEmpty()) msg = "Network error. Check your internet connection.";
                     else if (msg.toLowerCase(Locale.US).contains("unable to resolve host")) {
                         msg = "Offline or cannot reach openrouter.ai. Check your connection.";
                     }
-                    listener.onError(msg, fullText.toString());
+                    listener.onError(msg, fullText.toString(), fullReasoning.toString(), rMs);
                 }
             } catch (JSONException e) {
-                listener.onError("Failed to prepare request: " + e.getMessage(), fullText.toString());
+                listener.onError("Failed to prepare request: " + e.getMessage(), "", "", 0L);
             } catch (Throwable t) {
+                long rMs = calcReasoningMs(reasoningStartedAt, reasoningEndedAt);
                 if (handle.isCancelled()) {
-                    listener.onStopped(fullText.toString());
+                    listener.onStopped(fullText.toString(), fullReasoning.toString(), rMs);
                 } else {
-                    listener.onError("Unexpected error: " + t.getMessage(), fullText.toString());
+                    listener.onError("Unexpected error: " + t.getMessage(), fullText.toString(), fullReasoning.toString(), rMs);
                 }
             } finally {
                 if (reader != null) {
@@ -199,6 +230,12 @@ public final class OpenRouterClient {
             }
         }).start();
         return handle;
+    }
+
+    private static long calcReasoningMs(long start, long end) {
+        if (start <= 0L) return 0L;
+        long finish = end > 0L ? end : System.currentTimeMillis();
+        return Math.max(0L, finish - start);
     }
 
     /**
