@@ -38,6 +38,7 @@ public class SwipeDrawerLayout extends FrameLayout {
     private boolean isOpen = false;
     private boolean dragging = false;
     private boolean ignoreGesture = false;
+    private boolean swipeEnabled = true;
     private float downX = 0f;
     private float downY = 0f;
     private float startProgress = 0f;
@@ -66,6 +67,10 @@ public class SwipeDrawerLayout extends FrameLayout {
         if (this.drawerScrim != null) {
             this.drawerScrim.setOnClickListener(v -> close());
         }
+    }
+
+    public void setSwipeEnabled(boolean enabled) {
+        this.swipeEnabled = enabled;
     }
 
     public boolean isDrawerOpen() {
@@ -150,6 +155,9 @@ public class SwipeDrawerLayout extends FrameLayout {
     public boolean onInterceptTouchEvent(MotionEvent ev) {
         if (drawerOverlay == null || drawerPanel == null || drawerScrim == null) {
             return super.onInterceptTouchEvent(ev);
+        }
+        if (!swipeEnabled && !isOpen) {
+            return false;
         }
 
         switch (ev.getActionMasked()) {

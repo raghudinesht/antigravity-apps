@@ -43,6 +43,8 @@ javac --release 17 -d "$TEST_OBJ_DIR" \
   "$JAVA_DIR/com/raghudinesht/openchat/ChatHelpers.java" \
   "$JAVA_DIR/com/raghudinesht/openchat/SseParser.java" \
   "$JAVA_DIR/com/raghudinesht/openchat/MarkdownParser.java" \
+  "$JAVA_DIR/com/raghudinesht/openchat/WavEncoder.java" \
+  "$JAVA_DIR/com/raghudinesht/openchat/SpeechUtils.java" \
   "$TEST_DIR/com/raghudinesht/openchat/OpenChatUnitTests.java"
 java -cp "$TEST_OBJ_DIR" com.raghudinesht.openchat.OpenChatUnitTests
 
@@ -55,7 +57,7 @@ echo "==> Linking resources and generating R.java"
   -I "$ANDROID_JAR" \
   --manifest "$MANIFEST" \
   --java "$GEN_DIR" \
-  --min-sdk-version 26 \
+  --min-sdk-version 33 \
   --target-sdk-version 35 \
   "$OUT_DIR/compiled-res.zip"
 
@@ -67,7 +69,7 @@ echo "==> Converting bytecode to DEX with d8"
 mapfile -t CLASS_FILES < <(find "$OBJ_DIR" -name "*.class" | sort)
 "$BUILD_TOOLS/d8" \
   --lib "$ANDROID_JAR" \
-  --min-api 26 \
+  --min-api 33 \
   --release \
   --output "$DEX_DIR" \
   "${CLASS_FILES[@]}"
@@ -102,7 +104,7 @@ echo "==> Signing APK with apksigner"
   --ks-pass "pass:$KEYSTORE_PASS" \
   --ks-key-alias "$KEY_ALIAS" \
   --key-pass "pass:$KEY_PASS" \
-  --min-sdk-version 26 \
+  --min-sdk-version 33 \
   --v1-signing-enabled true \
   --v2-signing-enabled true \
   --v3-signing-enabled true \

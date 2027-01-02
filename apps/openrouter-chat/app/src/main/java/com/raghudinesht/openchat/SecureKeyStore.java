@@ -41,6 +41,12 @@ public final class SecureKeyStore {
     private static final String PREF_MODELS_UPDATED_AT = "cached_models_updated_at";
     private static final String PREF_REASONING_EFFORT = "reasoning_effort";
     private static final String PREF_FREE_ONLY = "models_free_only";
+    private static final String PREF_VOICE_ENGINE = "voice_engine";
+    private static final String PREF_VOICE_WAKE_PHRASE = "voice_wake_phrase";
+    private static final String PREF_VOICE_STT_MODEL = "voice_stt_model";
+    private static final String PREF_VOICE_TTS_MODEL = "voice_tts_model";
+    private static final String PREF_VOICE_TTS_VOICE = "voice_tts_voice";
+    private static final String PREF_VOICE_AUDIO_CUES = "voice_audio_cues";
 
     public static final String FALLBACK_DEFAULT_MODEL = "openrouter/free";
     public static final String REASONING_OFF = "off";
@@ -48,6 +54,9 @@ public final class SecureKeyStore {
     public static final String REASONING_MEDIUM = "medium";
     public static final String REASONING_HIGH = "high";
     public static final String DEFAULT_REASONING_EFFORT = REASONING_MEDIUM;
+
+    public static final String VOICE_ENGINE_OPENROUTER = "openrouter";
+    public static final String VOICE_ENGINE_DEVICE = "device";
 
     private final SharedPreferences prefs;
 
@@ -152,6 +161,62 @@ public final class SecureKeyStore {
 
     public long getModelsUpdatedAt() {
         return prefs.getLong(PREF_MODELS_UPDATED_AT, 0L);
+    }
+
+    public String getVoiceEngine() {
+        String v = prefs.getString(PREF_VOICE_ENGINE, VOICE_ENGINE_OPENROUTER);
+        return VOICE_ENGINE_DEVICE.equals(v) ? VOICE_ENGINE_DEVICE : VOICE_ENGINE_OPENROUTER;
+    }
+
+    public void setVoiceEngine(String engine) {
+        prefs.edit().putString(PREF_VOICE_ENGINE,
+                VOICE_ENGINE_DEVICE.equals(engine) ? VOICE_ENGINE_DEVICE : VOICE_ENGINE_OPENROUTER).apply();
+    }
+
+    public boolean isVoiceWakePhraseEnabled() {
+        return prefs.getBoolean(PREF_VOICE_WAKE_PHRASE, false);
+    }
+
+    public void setVoiceWakePhraseEnabled(boolean enabled) {
+        prefs.edit().putBoolean(PREF_VOICE_WAKE_PHRASE, enabled).apply();
+    }
+
+    public boolean isVoiceAudioCuesEnabled() {
+        return prefs.getBoolean(PREF_VOICE_AUDIO_CUES, true);
+    }
+
+    public void setVoiceAudioCuesEnabled(boolean enabled) {
+        prefs.edit().putBoolean(PREF_VOICE_AUDIO_CUES, enabled).apply();
+    }
+
+    public String getVoiceSttModel() {
+        String s = prefs.getString(PREF_VOICE_STT_MODEL, OpenRouterAudioClient.DEFAULT_STT_MODEL);
+        return (s == null || s.trim().isEmpty()) ? OpenRouterAudioClient.DEFAULT_STT_MODEL : s.trim();
+    }
+
+    public void setVoiceSttModel(String model) {
+        prefs.edit().putString(PREF_VOICE_STT_MODEL,
+                (model == null || model.trim().isEmpty()) ? OpenRouterAudioClient.DEFAULT_STT_MODEL : model.trim()).apply();
+    }
+
+    public String getVoiceTtsModel() {
+        String s = prefs.getString(PREF_VOICE_TTS_MODEL, OpenRouterAudioClient.DEFAULT_TTS_MODEL);
+        return (s == null || s.trim().isEmpty()) ? OpenRouterAudioClient.DEFAULT_TTS_MODEL : s.trim();
+    }
+
+    public void setVoiceTtsModel(String model) {
+        prefs.edit().putString(PREF_VOICE_TTS_MODEL,
+                (model == null || model.trim().isEmpty()) ? OpenRouterAudioClient.DEFAULT_TTS_MODEL : model.trim()).apply();
+    }
+
+    public String getVoiceTtsVoice() {
+        String s = prefs.getString(PREF_VOICE_TTS_VOICE, OpenRouterAudioClient.DEFAULT_TTS_VOICE);
+        return (s == null || s.trim().isEmpty()) ? OpenRouterAudioClient.DEFAULT_TTS_VOICE : s.trim();
+    }
+
+    public void setVoiceTtsVoice(String voice) {
+        prefs.edit().putString(PREF_VOICE_TTS_VOICE,
+                (voice == null || voice.trim().isEmpty()) ? OpenRouterAudioClient.DEFAULT_TTS_VOICE : voice.trim()).apply();
     }
 
     public String getSystemPrompt() {

@@ -138,6 +138,25 @@ public class SettingsActivity extends Activity {
         wireReasoningChip(R.id.chip_reason_med, SecureKeyStore.REASONING_MEDIUM);
         wireReasoningChip(R.id.chip_reason_high, SecureKeyStore.REASONING_HIGH);
 
+        wireVoiceEngineChip(R.id.chip_voice_openrouter, SecureKeyStore.VOICE_ENGINE_OPENROUTER);
+        wireVoiceEngineChip(R.id.chip_voice_device, SecureKeyStore.VOICE_ENGINE_DEVICE);
+
+        View wakeChip = findViewById(R.id.chip_voice_wake);
+        if (wakeChip != null) {
+            wakeChip.setOnClickListener(v -> {
+                keyStore.setVoiceWakePhraseEnabled(!keyStore.isVoiceWakePhraseEnabled());
+                updateVoiceChips();
+            });
+        }
+
+        View cuesChip = findViewById(R.id.chip_voice_cues);
+        if (cuesChip != null) {
+            cuesChip.setOnClickListener(v -> {
+                keyStore.setVoiceAudioCuesEnabled(!keyStore.isVoiceAudioCuesEnabled());
+                updateVoiceChips();
+            });
+        }
+
         findViewById(R.id.btn_save_prompt).setOnClickListener(v -> {
             hideKeyboard();
             keyStore.setSystemPrompt(etSystemPrompt.getText().toString());
@@ -166,15 +185,45 @@ public class SettingsActivity extends Activity {
         }
     }
 
-    private void updateReasoningChips() {
-        String active = keyStore.getReasoningEffort();
-        styleReasoningChip(R.id.chip_reason_off, SecureKeyStore.REASONING_OFF.equals(active));
-        styleReasoningChip(R.id.chip_reason_low, SecureKeyStore.REASONING_LOW.equals(active));
-        styleReasoningChip(R.id.chip_reason_med, SecureKeyStore.REASONING_MEDIUM.equals(active));
-        styleReasoningChip(R.id.chip_reason_high, SecureKeyStore.REASONING_HIGH.equals(active));
+    private void wireVoiceEngineChip(int id, final String engine) {
+        View chip = findViewById(id);
+        if (chip != null) {
+            chip.setOnClickListener(v -> {
+                keyStore.setVoiceEngine(engine);
+                updateVoiceChips();
+            });
+        }
     }
 
-    private void styleReasoningChip(int id, boolean selected) {
+    private void updateReasoningChips() {
+        String active = keyStore.getReasoningEffort();
+        styleChip(R.id.chip_reason_off, SecureKeyStore.REASONING_OFF.equals(active));
+        styleChip(R.id.chip_reason_low, SecureKeyStore.REASONING_LOW.equals(active));
+        styleChip(R.id.chip_reason_med, SecureKeyStore.REASONING_MEDIUM.equals(active));
+        styleChip(R.id.chip_reason_high, SecureKeyStore.REASONING_HIGH.equals(active));
+    }
+
+    private void updateVoiceChips() {
+        String engine = keyStore.getVoiceEngine();
+        styleChip(R.id.chip_voice_openrouter, SecureKeyStore.VOICE_ENGINE_OPENROUTER.equals(engine));
+        styleChip(R.id.chip_voice_device, SecureKeyStore.VOICE_ENGINE_DEVICE.equals(engine));
+
+        boolean wakeOn = keyStore.isVoiceWakePhraseEnabled();
+        TextView wakeTv = findViewById(R.id.chip_voice_wake);
+        if (wakeTv != null) {
+            wakeTv.setText(wakeOn ? "Wake phrase: On" : "Wake phrase: Off");
+            styleChip(R.id.chip_voice_wake, wakeOn);
+        }
+
+        boolean cuesOn = keyStore.isVoiceAudioCuesEnabled();
+        TextView cuesTv = findViewById(R.id.chip_voice_cues);
+        if (cuesTv != null) {
+            cuesTv.setText(cuesOn ? "Audio cue: On" : "Audio cue: Off");
+            styleChip(R.id.chip_voice_cues, cuesOn);
+        }
+    }
+
+    private void styleChip(int id, boolean selected) {
         TextView tv = findViewById(id);
         if (tv == null) return;
         tv.setBackgroundResource(selected ? R.drawable.bg_think_chip_active : R.drawable.bg_chip);
@@ -210,6 +259,7 @@ public class SettingsActivity extends Activity {
         String model = keyStore.getDefaultModel();
         tvDefaultModel.setText(ChatHelpers.shortModelName(model) + "  (" + model + ")");
         updateReasoningChips();
+        updateVoiceChips();
     }
 
     @SuppressWarnings("deprecation")
@@ -223,46 +273,31 @@ public class SettingsActivity extends Activity {
                     int bg = getColor(R.color.bg_canvas);
                     window.setStatusBarColor(bg);
                     window.setNavigationBarColor(bg);
+                    window.setDecorFitsSystemWindows(false);
                 }
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                    if (Build.VERSION.SDK_INT < 35) window.setDecorFitsSystemWindows(false);
-                    WindowInsetsController controller = root.getWindowInsetsController();
-                    if (controller == null) controller = window.getInsetsController();
-                    if (controller != null) {
-                        controller.setSystemBarsAppearance(0,
-                                WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS
-                                        | WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS);
-                    }
+                WindowInsetsController controller = root.getWindowInsetsController();
+                if (controller == null) controller = window.getInsetsController();
+                if (controller != null) {
+                    controller.setSystemBarsAppearance(0,
+                            WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS
+                                    | WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS);
                 }
             } catch (Throwable ignored) {
             }
         });
     }
 
-    @SuppressWarnings("deprecation")
     private void applyWindowInsets(final View root) {
         if (root == null) return;
         root.setOnApplyWindowInsetsListener((v, insets) -> {
             if (insets == null) return null;
             try {
-                int left = 0, top = 0, right = 0, bottom = 0;
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                    Insets sys = insets.getInsets(WindowInsets.Type.systemBars()
-                            | WindowInsets.Type.displayCutout()
-                            | WindowInsets.Type.ime());
-                    if (sys != null) {
-                        left = sys.left;
-                        top = sys.top;
-                        right = sys.right;
-                        bottom = sys.bottom;
-                    }
-                } else {
-                    left = insets.getSystemWindowInsetLeft();
-                    top = insets.getSystemWindowInsetTop();
-                    right = insets.getSystemWindowInsetRight();
-                    bottom = insets.getSystemWindowInsetBottom();
+                Insets sys = insets.getInsets(WindowInsets.Type.systemBars()
+                        | WindowInsets.Type.displayCutout()
+                        | WindowInsets.Type.ime());
+                if (sys != null) {
+                    v.setPadding(sys.left, sys.top, sys.right, sys.bottom);
                 }
-                v.setPadding(left, top, right, bottom);
             } catch (Throwable ignored) {
             }
             return insets;

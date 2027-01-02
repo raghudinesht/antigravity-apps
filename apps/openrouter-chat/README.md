@@ -9,8 +9,18 @@ A minimal, Claude-inspired, local-first Android chat app (`com.raghudinesht.open
 - **Backups disabled:** `android:allowBackup="false"`, `fullBackupContent="false"`, and strict `data_extraction_rules.xml` keep your API key and chat database off cloud backups and device transfers.
 - **HTTPS only:** `usesCleartextTraffic="false"` and `network_security_config.xml` block all unencrypted HTTP traffic.
 
-## Features (v1.2.0)
+## Requirements
 
+- **Android 13+ (API 33)** or newer (`minSdkVersion="33"`, `targetSdkVersion="35"`).
+
+## Features (v1.3.0)
+
+- **Background Voice Call Mode:** Switch on hands-free voice mode like a phone call and keep reading papers, using other apps, or locking your screen while asking questions anytime. Powered by a `microphone` foreground service with ongoing **Mute / Unmute** and **End call** notification controls:
+  1. On-device 16 kHz adaptive noise-floor VAD (zero API calls during silence) + 400 ms pre-roll buffer so your first word isn't clipped.
+  2. OpenRouter Free STT (`fish-audio/transcribe-2-pro:free`) purely in memory, with optional wake-phrase gating (`"OpenChat…"` / `"Question…"`).
+  3. Live streaming LLM replies (`openrouter/free`, concise spoken system prompt, `Low` reasoning) persisted straight into your local SQLite chat thread.
+  4. Sentence-by-sentence TTS via OpenRouter Free (`heygen/heygen-voice-1-turbo:free`, temp MP3 deleted immediately after playback) with automatic seamless fallback to Android on-device `TextToSpeech`.
+  5. Full-screen animated voice orb overlay with **Minimize** (keeps call active as a compact banner), **Mute**, **Stop/Interrupt**, and **End call** controls.
 - **Zero-Setup Defaults:** Starts ready on **`openrouter/free`** with **Medium reasoning** enabled—just paste your OpenRouter API key and start chatting.
 - **Warm Editorial UI:** Claude-inspired dark charcoal & terracotta theme with serif headings, comfortable typography, 2-row floating pill composer, and smooth IME keyboard handling.
 - **Silky 60fps Streaming (SSE):** Vsync-paced (`Choreographer`) token reveal + incremental Markdown block patching (zero view teardown flicker!), floating **Scroll to bottom** pill, animated thinking dots, and instant **Stop**.
@@ -21,7 +31,7 @@ A minimal, Claude-inspired, local-first Android chat app (`com.raghudinesht.open
 - **API Key Diagnostics:** Save, show/hide, **Test key** (`GET /api/v1/key`), and remove key directly in **Settings**.
 - **Message Actions:** Copy response, regenerate last reply, inline **Retry** on error cards, long-press user message to **Copy** or **Edit & resend**, optional local system prompt.
 
-*Planned for later:* live voice mode and image attachments.
+*Planned for later:* image attachments.
 
 ## Download APK
 
@@ -36,4 +46,4 @@ chmod +x build-apk.sh
 ./build-apk.sh
 ```
 
-The signed APK is output to `build/openrouter-chat-v1.2.0.apk`.
+The signed APK is output to `build/openrouter-chat-v1.3.0.apk`.

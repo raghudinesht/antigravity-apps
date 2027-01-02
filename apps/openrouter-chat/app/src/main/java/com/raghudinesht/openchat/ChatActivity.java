@@ -1,11 +1,13 @@
 package com.raghudinesht.openchat;
 
+import android.Manifest;
 import android.app.Activity;
 import android.app.AlertDialog;
 import android.content.ClipData;
 import android.content.ClipboardManager;
 import android.content.Context;
 import android.content.Intent;
+import android.content.pm.PackageManager;
 import android.graphics.Insets;
 import android.graphics.Typeface;
 import android.os.Build;
@@ -43,11 +45,13 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.concurrent.atomic.AtomicBoolean;
 
-public class ChatActivity extends Activity {
+public class ChatActivity extends Activity implements VoiceCallService.Listener {
 
     private static final String STATE_CONV_ID = "state_conv_id";
     private static final String STATE_MODEL_ID = "state_model_id";
     private static final String STATE_DRAFT = "state_draft";
+
+    private static final int REQ_VOICE_PERMS = 901;
 
     private static final long MODEL_STALE_ON_LAUNCH_MS = 6L * 3_600_000L; // 6 hours
     private static final long MODEL_STALE_ON_PICKER_MS = 5L * 60_000L;    // 5 minutes
@@ -76,12 +80,30 @@ public class ChatActivity extends Activity {
     private LinearLayout messagesContainer;
     private View composerOuter;
     private EditText inputComposer;
+    private ImageButton btnVoiceMode;
     private ImageButton btnSend;
     private View btnThinkToggle;
     private ImageView ivThinkIcon;
     private TextView tvThinkLabel;
     private View offlineKeyHint;
     private ImageButton btnScrollBottom;
+
+    // Voice Call UI
+    private View voiceActiveBanner;
+    private TextView tvVoiceBannerStatus;
+    private View btnVoiceBannerEnd;
+    private View voiceOverlay;
+    private TextView tvVoiceModel;
+    private View voiceOrb;
+    private View voiceOrbRing;
+    private TextView tvVoiceStatus;
+    private TextView tvVoiceUser;
+    private TextView tvVoiceAssistant;
+    private ImageButton btnVoiceMute;
+    private TextView tvVoiceMuteLabel;
+    private View btnVoiceInterrupt;
+    private Runnable voicePulseAnimator = null;
+    private VoiceCallService.State lastVoiceState = VoiceCallService.State.IDLE;
 
     // Drawer Views
     private EditText drawerSearch;
@@ -251,6 +273,26 @@ public class ChatActivity extends Activity {
         if (currentMessages.isEmpty()) {
             showWelcomeState();
         }
+        VoiceCallService.setListener(this);
+        syncVoiceUiState();
+    }
+
+    @Override
+    protected void onPause() {
+        super.onPause();
+        // Detach UI callbacks when hidden; VoiceCallService keeps running in background!
+        stopVoicePulseAnimation();
+        VoiceCallService.setListener(null);
+    }
+
+    @Override
+    protected void onNewIntent(Intent intent) {
+        super.onNewIntent(intent);
+        setIntent(intent);
+        if (VoiceCallService.isRunning()) {
+            showVoiceOverlay();
+            syncVoiceUiState();
+        }
     }
 
     @Override
@@ -267,6 +309,8 @@ public class ChatActivity extends Activity {
     protected void onDestroy() {
         stopTypingAnimation();
         stopThinkingTimer();
+        stopVoicePulseAnimation();
+        VoiceCallService.setListener(null);
         if (frameCallbackActive) {
             choreographer.removeFrameCallback(streamFrameCallback);
             frameCallbackActive = false;
@@ -281,11 +325,29 @@ public class ChatActivity extends Activity {
     @SuppressWarnings("deprecation")
     @Override
     public void onBackPressed() {
+        if (voiceOverlay != null && voiceOverlay.getVisibility() == View.VISIBLE) {
+            // Minimize to background banner so the voice call stays active.
+            hideVoiceOverlay();
+            return;
+        }
         if (rootLayout != null && rootLayout.isDrawerOpen()) {
             rootLayout.close();
             return;
         }
         super.onBackPressed();
+    }
+
+    @Override
+    public void onRequestPermissionsResult(int requestCode, String[] permissions, int[] grantResults) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults);
+        if (requestCode == REQ_VOICE_PERMS) {
+            boolean micGranted = checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED;
+            if (micGranted) {
+                launchVoiceCallService();
+            } else {
+                Toast.makeText(this, "Microphone permission is needed for Voice Call Mode", Toast.LENGTH_LONG).show();
+            }
+        }
     }
 
     private void bindViews() {
@@ -298,12 +360,27 @@ public class ChatActivity extends Activity {
         messagesContainer = findViewById(R.id.messages_container);
         composerOuter = findViewById(R.id.composer_outer);
         inputComposer = findViewById(R.id.et_composer);
+        btnVoiceMode = findViewById(R.id.btn_voice_mode);
         btnSend = findViewById(R.id.btn_send);
         btnThinkToggle = findViewById(R.id.btn_think_toggle);
         ivThinkIcon = findViewById(R.id.iv_think_icon);
         tvThinkLabel = findViewById(R.id.tv_think_label);
         offlineKeyHint = findViewById(R.id.tv_no_key_hint);
         btnScrollBottom = findViewById(R.id.btn_scroll_bottom);
+
+        voiceActiveBanner = findViewById(R.id.voice_active_banner);
+        tvVoiceBannerStatus = findViewById(R.id.tv_voice_banner_status);
+        btnVoiceBannerEnd = findViewById(R.id.btn_voice_banner_end);
+        voiceOverlay = findViewById(R.id.voice_overlay);
+        tvVoiceModel = findViewById(R.id.tv_voice_model);
+        voiceOrb = findViewById(R.id.voice_orb);
+        voiceOrbRing = findViewById(R.id.voice_orb_ring);
+        tvVoiceStatus = findViewById(R.id.tv_voice_status);
+        tvVoiceUser = findViewById(R.id.tv_voice_user);
+        tvVoiceAssistant = findViewById(R.id.tv_voice_assistant);
+        btnVoiceMute = findViewById(R.id.btn_voice_mute);
+        tvVoiceMuteLabel = findViewById(R.id.tv_voice_mute_label);
+        btnVoiceInterrupt = findViewById(R.id.btn_voice_interrupt);
 
         View overlay = findViewById(R.id.drawer_overlay);
         View scrim = findViewById(R.id.drawer_scrim);
@@ -348,6 +425,42 @@ public class ChatActivity extends Activity {
         btnThinkToggle.setOnClickListener(v -> {
             haptic(v);
             showReasoningEffortDialog();
+        });
+
+        btnVoiceMode.setOnClickListener(v -> {
+            haptic(v);
+            onVoiceModeClicked();
+        });
+
+        voiceActiveBanner.setOnClickListener(v -> {
+            haptic(v);
+            showVoiceOverlay();
+            syncVoiceUiState();
+        });
+
+        btnVoiceBannerEnd.setOnClickListener(v -> {
+            haptic(v);
+            sendVoiceServiceAction(VoiceCallService.ACTION_STOP);
+        });
+
+        findViewById(R.id.btn_voice_minimize).setOnClickListener(v -> {
+            haptic(v);
+            hideVoiceOverlay();
+        });
+
+        btnVoiceMute.setOnClickListener(v -> {
+            haptic(v);
+            sendVoiceServiceAction(VoiceCallService.ACTION_TOGGLE_MUTE);
+        });
+
+        btnVoiceInterrupt.setOnClickListener(v -> {
+            haptic(v);
+            sendVoiceServiceAction(VoiceCallService.ACTION_INTERRUPT);
+        });
+
+        findViewById(R.id.btn_voice_end).setOnClickListener(v -> {
+            haptic(v);
+            sendVoiceServiceAction(VoiceCallService.ACTION_STOP);
         });
 
         btnSend.setOnClickListener(v -> {
@@ -1720,6 +1833,203 @@ public class ChatActivity extends Activity {
         Toast.makeText(this, "Using " + ChatHelpers.shortModelName(modelId), Toast.LENGTH_SHORT).show();
     }
 
+    // --- Background Voice Call Mode ---
+
+    private void onVoiceModeClicked() {
+        if (!keyStore.hasApiKey()) {
+            Toast.makeText(this, "Add your OpenRouter API key in Settings first", Toast.LENGTH_SHORT).show();
+            openSettings();
+            return;
+        }
+        if (VoiceCallService.isRunning()) {
+            showVoiceOverlay();
+            syncVoiceUiState();
+            return;
+        }
+        List<String> missing = new ArrayList<>();
+        if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+            missing.add(Manifest.permission.RECORD_AUDIO);
+        }
+        if (checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
+            missing.add(Manifest.permission.POST_NOTIFICATIONS);
+        }
+        if (!missing.isEmpty()) {
+            requestPermissions(missing.toArray(new String[0]), REQ_VOICE_PERMS);
+            return;
+        }
+        launchVoiceCallService();
+    }
+
+    private void launchVoiceCallService() {
+        if (isStreaming) stopStreaming();
+        hideKeyboard();
+        Intent startIntent = new Intent(this, VoiceCallService.class)
+                .setAction(VoiceCallService.ACTION_START)
+                .putExtra(VoiceCallService.EXTRA_CONV_ID, currentConvId)
+                .putExtra(VoiceCallService.EXTRA_MODEL_ID, currentModelId);
+        startForegroundService(startIntent);
+        showVoiceOverlay();
+        tvVoiceModel.setText(ChatHelpers.shortModelName(currentModelId) + " · Background call");
+        tvVoiceStatus.setText("Starting call…");
+        tvVoiceUser.setText("");
+        tvVoiceAssistant.setText("");
+    }
+
+    private void sendVoiceServiceAction(String action) {
+        Intent intent = new Intent(this, VoiceCallService.class).setAction(action);
+        startService(intent);
+    }
+
+    private void showVoiceOverlay() {
+        if (voiceOverlay == null) return;
+        hideKeyboard();
+        if (rootLayout != null) {
+            if (rootLayout.isDrawerOpen()) rootLayout.close();
+            rootLayout.setSwipeEnabled(false);
+        }
+        voiceOverlay.setVisibility(View.VISIBLE);
+        voiceActiveBanner.setVisibility(View.GONE);
+        tvVoiceModel.setText(ChatHelpers.shortModelName(currentModelId) + " · Background call");
+    }
+
+    private void hideVoiceOverlay() {
+        if (voiceOverlay == null) return;
+        stopVoicePulseAnimation();
+        voiceOverlay.setVisibility(View.GONE);
+        if (rootLayout != null) rootLayout.setSwipeEnabled(true);
+        voiceActiveBanner.setVisibility(VoiceCallService.isRunning() ? View.VISIBLE : View.GONE);
+    }
+
+    private void syncVoiceUiState() {
+        boolean running = VoiceCallService.isRunning();
+        if (!running) {
+            voiceActiveBanner.setVisibility(View.GONE);
+            if (voiceOverlay.getVisibility() == View.VISIBLE) {
+                hideVoiceOverlay();
+            }
+            return;
+        }
+        if (voiceOverlay.getVisibility() != View.VISIBLE) {
+            voiceActiveBanner.setVisibility(View.VISIBLE);
+        }
+        onStateChanged(VoiceCallService.getCurrentState(), VoiceCallService.getCurrentStatusText());
+        onTranscript(VoiceCallService.getLastUserText(), VoiceCallService.getLastAssistantText());
+    }
+
+    @Override
+    public void onStateChanged(VoiceCallService.State state, String statusText) {
+        lastVoiceState = state;
+        String label = (statusText == null || statusText.isEmpty()) ? state.name() : statusText;
+        tvVoiceStatus.setText(label);
+        tvVoiceBannerStatus.setText("Voice call · " + label);
+
+        boolean muted = VoiceCallService.isMuted() || state == VoiceCallService.State.MUTED;
+        btnVoiceMute.setImageResource(muted ? R.drawable.ic_mic_off : R.drawable.ic_mic);
+        btnVoiceMute.setBackgroundResource(muted ? R.drawable.bg_think_chip_active : R.drawable.bg_btn_secondary);
+        tvVoiceMuteLabel.setText(muted ? "Unmute" : "Mute");
+
+        boolean canInterrupt = state == VoiceCallService.State.TRANSCRIBING
+                || state == VoiceCallService.State.THINKING
+                || state == VoiceCallService.State.SPEAKING;
+        btnVoiceInterrupt.setAlpha(canInterrupt ? 1.0f : 0.45f);
+        btnVoiceInterrupt.setEnabled(canInterrupt);
+
+        if (VoiceCallService.isRunning() && voiceOverlay.getVisibility() != View.VISIBLE) {
+            voiceActiveBanner.setVisibility(View.VISIBLE);
+        }
+
+        if (state == VoiceCallService.State.THINKING || state == VoiceCallService.State.TRANSCRIBING
+                || state == VoiceCallService.State.SPEAKING) {
+            startVoicePulseAnimation(state == VoiceCallService.State.SPEAKING ? 1.14f : 1.08f,
+                    state == VoiceCallService.State.SPEAKING ? 420L : 700L);
+        } else {
+            stopVoicePulseAnimation();
+            if (muted) {
+                voiceOrb.animate().scaleX(0.92f).scaleY(0.92f).alpha(0.45f).setDuration(180).start();
+                voiceOrbRing.animate().scaleX(0.90f).scaleY(0.90f).alpha(0.18f).setDuration(180).start();
+            } else {
+                voiceOrb.animate().alpha(1.0f).setDuration(180).start();
+                voiceOrbRing.animate().alpha(0.45f).setDuration(180).start();
+            }
+        }
+    }
+
+    @Override
+    public void onAmplitude(float level01) {
+        if (voiceOverlay == null || voiceOverlay.getVisibility() != View.VISIBLE) return;
+        if (lastVoiceState != VoiceCallService.State.LISTENING
+                && lastVoiceState != VoiceCallService.State.CAPTURING) {
+            return;
+        }
+        float clamped = Math.max(0f, Math.min(1f, level01));
+        float orbScale = 1.0f + clamped * 0.24f;
+        float ringScale = 1.0f + clamped * 0.34f;
+        float ringAlpha = 0.32f + clamped * 0.55f;
+        voiceOrb.setScaleX(orbScale);
+        voiceOrb.setScaleY(orbScale);
+        voiceOrbRing.setScaleX(ringScale);
+        voiceOrbRing.setScaleY(ringScale);
+        voiceOrbRing.setAlpha(ringAlpha);
+    }
+
+    @Override
+    public void onTranscript(String userText, String assistantText) {
+        if (tvVoiceUser != null) {
+            tvVoiceUser.setText(userText != null && !userText.isEmpty() ? "“" + userText + "”" : "");
+        }
+        if (tvVoiceAssistant != null) {
+            tvVoiceAssistant.setText(assistantText != null ? assistantText : "");
+        }
+    }
+
+    @Override
+    public void onConversationUpdated(String conversationId) {
+        if (conversationId == null || conversationId.isEmpty()) return;
+        refreshDrawerHistory(drawerSearch.getText().toString());
+        if (!isStreaming) {
+            if (currentConvId == null || currentConvId.equals(conversationId)) {
+                currentConvId = conversationId;
+                loadConversation(conversationId, true);
+            }
+        }
+    }
+
+    @Override
+    public void onCallEnded() {
+        stopVoicePulseAnimation();
+        if (voiceActiveBanner != null) voiceActiveBanner.setVisibility(View.GONE);
+        if (voiceOverlay != null && voiceOverlay.getVisibility() == View.VISIBLE) {
+            hideVoiceOverlay();
+        }
+        refreshDrawerHistory(drawerSearch.getText().toString());
+    }
+
+    private void startVoicePulseAnimation(final float targetScale, final long periodMs) {
+        stopVoicePulseAnimation();
+        final boolean[] expand = {true};
+        voicePulseAnimator = new Runnable() {
+            @Override
+            public void run() {
+                if (voiceOverlay == null || voiceOverlay.getVisibility() != View.VISIBLE) return;
+                float s = expand[0] ? targetScale : 0.96f;
+                float rs = expand[0] ? targetScale + 0.14f : 0.94f;
+                float ra = expand[0] ? 0.72f : 0.28f;
+                voiceOrb.animate().scaleX(s).scaleY(s).alpha(1.0f).setDuration(periodMs).start();
+                voiceOrbRing.animate().scaleX(rs).scaleY(rs).alpha(ra).setDuration(periodMs).start();
+                expand[0] = !expand[0];
+                mainHandler.postDelayed(this, periodMs);
+            }
+        };
+        mainHandler.post(voicePulseAnimator);
+    }
+
+    private void stopVoicePulseAnimation() {
+        if (voicePulseAnimator != null) {
+            mainHandler.removeCallbacks(voicePulseAnimator);
+            voicePulseAnimator = null;
+        }
+    }
+
     private void openSettings() {
         startActivity(new Intent(this, SettingsActivity.class));
     }
@@ -1759,48 +2069,33 @@ public class ChatActivity extends Activity {
                     int bg = getColor(R.color.bg_canvas);
                     window.setStatusBarColor(bg);
                     window.setNavigationBarColor(bg);
+                    window.setDecorFitsSystemWindows(false);
                 }
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                    if (Build.VERSION.SDK_INT < 35) window.setDecorFitsSystemWindows(false);
-                    WindowInsetsController controller = root.getWindowInsetsController();
-                    if (controller == null) controller = window.getInsetsController();
-                    if (controller != null) {
-                        controller.setSystemBarsAppearance(0,
-                                WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS
-                                        | WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS);
-                    }
+                WindowInsetsController controller = root.getWindowInsetsController();
+                if (controller == null) controller = window.getInsetsController();
+                if (controller != null) {
+                    controller.setSystemBarsAppearance(0,
+                            WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS
+                                    | WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS);
                 }
             } catch (Throwable ignored) {
             }
         });
     }
 
-    @SuppressWarnings("deprecation")
     private void applyWindowInsets(final View root) {
         if (root == null) return;
         root.setOnApplyWindowInsetsListener((v, insets) -> {
             if (insets == null) return null;
             try {
-                int left = 0, top = 0, right = 0, bottom = 0, imeBottom = 0;
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                    Insets sys = insets.getInsets(WindowInsets.Type.systemBars()
-                            | WindowInsets.Type.displayCutout()
-                            | WindowInsets.Type.ime());
-                    Insets ime = insets.getInsets(WindowInsets.Type.ime());
-                    if (sys != null) {
-                        left = sys.left;
-                        top = sys.top;
-                        right = sys.right;
-                        bottom = sys.bottom;
-                    }
-                    if (ime != null) imeBottom = ime.bottom;
-                } else {
-                    left = insets.getSystemWindowInsetLeft();
-                    top = insets.getSystemWindowInsetTop();
-                    right = insets.getSystemWindowInsetRight();
-                    bottom = insets.getSystemWindowInsetBottom();
+                Insets sys = insets.getInsets(WindowInsets.Type.systemBars()
+                        | WindowInsets.Type.displayCutout()
+                        | WindowInsets.Type.ime());
+                Insets ime = insets.getInsets(WindowInsets.Type.ime());
+                if (sys != null) {
+                    v.setPadding(sys.left, sys.top, sys.right, sys.bottom);
                 }
-                v.setPadding(left, top, right, bottom);
+                int imeBottom = (ime != null) ? ime.bottom : 0;
 
                 // Gently keep the latest message visible when the keyboard opens.
                 if (imeBottom > lastKeyboardInset && imeBottom > 0 && !userScrolledUp && chatScroll != null) {

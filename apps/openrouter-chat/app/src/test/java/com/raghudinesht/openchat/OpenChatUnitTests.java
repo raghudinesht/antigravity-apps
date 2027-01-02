@@ -29,6 +29,8 @@ public final class OpenChatUnitTests {
         testSseParser();
         testMarkdownParser();
         testChatHelpers();
+        testWavEncoder();
+        testSpeechUtils();
 
         System.out.println("Tests passed: " + passed + ", failed: " + failed);
         if (failed > 0) System.exit(1);
@@ -146,5 +148,58 @@ public final class OpenChatUnitTests {
         assertEq("greet morning", "Good morning", ChatHelpers.greeting(9));
         assertEq("greet afternoon", "Good afternoon", ChatHelpers.greeting(14));
         assertEq("greet evening", "Good evening", ChatHelpers.greeting(21));
+    }
+
+    private static void testWavEncoder() {
+        short[] samples = new short[]{0, 1000, -1000, 32767};
+        byte[] wav = WavEncoder.encodePcm16Mono(samples, samples.length, 16_000);
+        assertEq("wav length", "52", String.valueOf(wav.length));
+        assertEq("wav RIFF", "RIFF", new String(wav, 0, 4, java.nio.charset.StandardCharsets.US_ASCII));
+        assertEq("wav WAVE", "WAVE", new String(wav, 8, 4, java.nio.charset.StandardCharsets.US_ASCII));
+        assertEq("wav fmt", "fmt ", new String(wav, 12, 4, java.nio.charset.StandardCharsets.US_ASCII));
+        assertEq("wav data", "data", new String(wav, 36, 4, java.nio.charset.StandardCharsets.US_ASCII));
+
+        int sr = (wav[24] & 0xFF) | ((wav[25] & 0xFF) << 8) | ((wav[26] & 0xFF) << 16) | ((wav[27] & 0xFF) << 24);
+        int dataSize = (wav[40] & 0xFF) | ((wav[41] & 0xFF) << 8) | ((wav[42] & 0xFF) << 16) | ((wav[43] & 0xFF) << 24);
+        assertEq("wav sample rate", "16000", String.valueOf(sr));
+        assertEq("wav data size", "8", String.valueOf(dataSize));
+
+        double rmsZero = WavEncoder.computeRms(new short[]{0, 0, 0}, 3);
+        double rmsConst = WavEncoder.computeRms(new short[]{1000, -1000}, 2);
+        assertTrue("rms zero", Math.abs(rmsZero) < 0.001);
+        assertTrue("rms 1000", Math.abs(rmsConst - 1000.0) < 0.001);
+        assertTrue("rms empty", WavEncoder.computeRms(null, 0) == 0.0);
+    }
+
+    private static void testSpeechUtils() {
+        assertEq("clean speaker tags", "What is attention?",
+                SpeechUtils.cleanTranscript("<|speaker:0|> What is attention? [laughter]"));
+        assertEq("clean noise only", "", SpeechUtils.cleanTranscript("[silence] ... [noise]"));
+
+        assertEq("md to speech", "Use attention to weigh tokens. I put the code in the chat.",
+                SpeechUtils.markdownToSpeech("### **Use** `attention` to weigh tokens.\n```py\nx=1\n```"));
+        assertEq("md link stripped", "See OpenRouter for details.",
+                SpeechUtils.markdownToSpeech("See [OpenRouter](https://openrouter.ai) for details."));
+
+        assertEq("wake off passthrough", "Explain Bayes theorem",
+                SpeechUtils.applyWakePhrase("Explain Bayes theorem", false));
+        assertEq("wake on miss", "null",
+                String.valueOf(SpeechUtils.applyWakePhrase("Just muttering while reading", true)));
+        assertEq("wake on hit", "what is KL divergence?",
+                SpeechUtils.applyWakePhrase("Hey OpenChat, what is KL divergence?", true));
+        assertEq("wake question hit", "summarize section two",
+                SpeechUtils.applyWakePhrase("Question: summarize section two", true));
+        assertEq("wake word boundary", "null",
+                String.valueOf(SpeechUtils.applyWakePhrase("Questionable idea", true)));
+        assertEq("wake phrase only", "null",
+                String.valueOf(SpeechUtils.applyWakePhrase("Hey OpenChat!", true)));
+
+        SpeechUtils.SentenceChunker chunker = new SpeechUtils.SentenceChunker();
+        java.util.List<String> c1 = chunker.append("Dr. Smith measured 3.14 volts. ");
+        assertEq("abbrev and decimal kept intact", "1", String.valueOf(c1.size()));
+        assertEq("first sentence", "Dr. Smith measured 3.14 volts.", c1.get(0));
+        java.util.List<String> c2 = chunker.append("Then he stopped");
+        assertEq("partial buffered", "0", String.valueOf(c2.size()));
+        assertEq("flush tail", "Then he stopped", chunker.flush());
     }
 }
